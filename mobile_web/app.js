@@ -31,6 +31,9 @@
     todo: "To-Do List"
   };
 
+  const CACHE_TTL_MS = 60 * 1000;
+  const AUTH_TOKEN_KEY = "celebi_auth_token";
+
   const now = new Date();
   const state = {
     activeTab: "dashboard",
@@ -41,11 +44,23 @@
     selectedDate: formatDateIso(now),
     activeCategories: new Set(CATEGORY_ORDER),
     knownCategories: [...CATEGORY_ORDER],
+    pinRequired: false,
     dashboard: null,
     horario: null,
     eventos: [],
     tareas: { activas: [], archivadas: [] },
-    syncTimer: null
+    loaded: {
+      dashboard: false,
+      horario: false,
+      calendario: false,
+      todo: false
+    },
+    lastFetched: {
+      dashboard: 0,
+      horario: 0,
+      calendario: 0,
+      todo: 0
+    }
   };
 
   function getInitialWeekday() {
@@ -81,6 +96,123 @@
     return SUBJECT_COLORS[subject] || "#555555";
   }
 
+  function getAuthToken() {
+    try {
+      return localStorage.getItem(AUTH_TOKEN_KEY) || "";
+    } catch {
+      return "";
+    }
+  }
+
+  function setAuthToken(token) {
+    try {
+      if (token) {
+        localStorage.setItem(AUTH_TOKEN_KEY, token);
+      } else {
+        localStorage.removeItem(AUTH_TOKEN_KEY);
+      }
+    } catch {
+      // Ignorar si el almacenamiento está restringido
+    }
+  }
+
+  function isTabFresh(tab) {
+    return Boolean(state.loaded[tab]) && (Date.now() - state.lastFetched[tab]) < CACHE_TTL_MS;
+  }
+
+  function invalidateTabs(...tabs) {
+    const targets = tabs.length > 0 ? tabs : ["dashboard", "horario", "calendario", "todo"];
+    for (const tab of targets) {
+      if (Object.prototype.hasOwnProperty.call(state.lastFetched, tab)) {
+        state.lastFetched[tab] = 0;
+      }
+    }
+  }
+
+  function resetMemoryCache() {
+    state.dashboard = null;
+    state.horario = null;
+    state.eventos = [];
+    state.tareas = { activas: [], archivadas: [] };
+    for (const tab of ["dashboard", "horario", "calendario", "todo"]) {
+      state.loaded[tab] = false;
+      state.lastFetched[tab] = 0;
+    }
+  }
+
+  function clearApiCaches() {
+    if ("caches" in window) {
+      caches.keys().then((keys) =>
+        Promise.all(
+          keys
+            .filter((k) => k.startsWith("celebi-api-"))
+            .map((k) => caches.delete(k))
+        )
+      ).catch(() => {});
+    }
+  }
+
+  function isAppLocked() {
+    const appShell = document.getElementById("app-shell");
+    return Boolean(appShell && appShell.hidden);
+  }
+
+  function showPinScreen(errorMessage = "") {
+    const lockScreen = document.getElementById("pin-lock-screen");
+    const appShell = document.getElementById("app-shell");
+    const pinError = document.getElementById("pin-error");
+    const pinInput = document.getElementById("pin-input");
+    const pinCard = document.getElementById("pin-card");
+
+    if (appShell) appShell.hidden = true;
+    if (lockScreen) lockScreen.hidden = false;
+
+    if (pinError) {
+      if (errorMessage) {
+        pinError.textContent = errorMessage;
+        pinError.hidden = false;
+      } else {
+        pinError.textContent = "";
+        pinError.hidden = true;
+      }
+    }
+
+    if (errorMessage && pinCard) {
+      pinCard.classList.remove("is-shake");
+      void pinCard.offsetWidth;
+      pinCard.classList.add("is-shake");
+    }
+
+    if (pinInput) {
+      pinInput.value = "";
+      pinInput.focus();
+    }
+  }
+
+  function unlockApp(pinRequired) {
+    state.pinRequired = Boolean(pinRequired);
+    const lockScreen = document.getElementById("pin-lock-screen");
+    const appShell = document.getElementById("app-shell");
+    const lockBtn = document.getElementById("btn-lock");
+    const pinError = document.getElementById("pin-error");
+
+    if (pinError) {
+      pinError.textContent = "";
+      pinError.hidden = true;
+    }
+    if (lockScreen) lockScreen.hidden = true;
+    if (appShell) appShell.hidden = false;
+    if (lockBtn) lockBtn.hidden = !state.pinRequired;
+  }
+
+  function lockApp(message = "") {
+    setAuthToken("");
+    resetMemoryCache();
+    clearApiCaches();
+    closeModal();
+    showPinScreen(message);
+  }
+
   function setSyncState(mode, label) {
     const pill = document.getElementById("sync-pill");
     const text = document.getElementById("sync-label");
@@ -101,20 +233,33 @@
   }
 
   async function apiFetch(path, options = {}) {
+    const { skipAuth = false, headers: customHeaders = {}, ...fetchOptions } = options;
+    const headers = {
+      "Content-Type": "application/json",
+      ...customHeaders
+    };
+    const token = getAuthToken();
+    if (!skipAuth && token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+
     setSyncState("syncing", "Sincronizando…");
     try {
       const res = await fetch(path, {
-        headers: {
-          "Content-Type": "application/json",
-          ...(options.headers || {})
-        },
-        ...options
+        headers,
+        ...fetchOptions
       });
 
       const contentType = res.headers.get("content-type") || "";
       const body = contentType.includes("application/json")
         ? await res.json()
         : await res.text();
+
+      if (res.status === 401 && !skipAuth) {
+        setSyncState("offline", "Bloqueado");
+        lockApp("Introduce tu PIN para continuar.");
+        throw new Error((body && body.detail) || "Autenticación requerida.");
+      }
 
       if (!res.ok) {
         const msg = (body && body.detail) ? body.detail : `Error HTTP ${res.status}`;
@@ -134,7 +279,19 @@
   }
 
   // --- NAVIGATION ---
-  function switchTab(tab, refresh = true) {
+  function renderTab(tab) {
+    if (tab === "dashboard") {
+      renderDashboard();
+    } else if (tab === "horario") {
+      renderHorario();
+    } else if (tab === "calendario") {
+      renderCalendario();
+    } else if (tab === "todo") {
+      renderTareas();
+    }
+  }
+
+  function switchTab(tab, forceRefresh = false) {
     state.activeTab = tab;
     document.querySelectorAll(".nav-btn").forEach((btn) => {
       btn.classList.toggle("is-active", btn.dataset.tab === tab);
@@ -146,35 +303,53 @@
     });
     const sub = document.getElementById("topbar-subtitle");
     if (sub) sub.textContent = TAB_TITLES[tab] || "";
-    if (refresh) {
-      loadTab(tab).catch((err) => showToast(err.message, true));
+
+    if (state.loaded[tab]) {
+      renderTab(tab);
+    }
+    if (forceRefresh || !isTabFresh(tab)) {
+      loadTab(tab, forceRefresh).catch((err) => {
+        if (!isAppLocked()) showToast(err.message, true);
+      });
+    } else {
+      setSyncState("synced", "En caché");
     }
   }
 
-  async function loadTab(tab) {
+  async function loadTab(tab, force = false) {
     if (tab === "dashboard") {
-      await loadDashboard();
+      await loadDashboard(force);
     } else if (tab === "horario") {
-      await loadHorario();
+      await loadHorario(force);
     } else if (tab === "calendario") {
-      await loadCalendario();
+      await loadCalendario(force);
     } else if (tab === "todo") {
-      await loadTareas();
+      await loadTareas(force);
     }
   }
 
-  async function refreshAll(silent = false) {
+  async function refreshAll(force = false, silent = false) {
+    if (isAppLocked()) return;
+    if (force) {
+      invalidateTabs();
+    }
     try {
-      await loadTab(state.activeTab);
+      await loadTab(state.activeTab, force);
     } catch (err) {
-      if (!silent) showToast(err.message, true);
+      if (!silent && !isAppLocked()) showToast(err.message, true);
     }
   }
 
   // --- DASHBOARD ---
-  async function loadDashboard() {
+  async function loadDashboard(force = false) {
+    if (!force && isTabFresh("dashboard")) {
+      renderDashboard();
+      return;
+    }
     const data = await apiFetch("/api/dashboard");
     state.dashboard = data;
+    state.loaded.dashboard = true;
+    state.lastFetched.dashboard = Date.now();
     renderDashboard();
   }
 
@@ -249,9 +424,15 @@
   }
 
   // --- HORARIO ---
-  async function loadHorario() {
+  async function loadHorario(force = false) {
+    if (!force && isTabFresh("horario")) {
+      renderHorario();
+      return;
+    }
     const data = await apiFetch("/api/horario");
     state.horario = data;
+    state.loaded.horario = true;
+    state.lastFetched.horario = Date.now();
     if (!data.dias.includes(state.selectedDay)) {
       state.selectedDay = data.dias[0] || "Lunes";
     }
@@ -389,7 +570,8 @@
           body: JSON.stringify({ dia, hora, asignatura: valor })
         });
         closeModal();
-        await loadHorario();
+        invalidateTabs("horario");
+        await loadHorario(true);
         showToast(valor.trim() ? "Clase guardada." : "Clase eliminada.");
       } catch (err) {
         showToast(err.message, true);
@@ -537,7 +719,8 @@
           body: JSON.stringify({ franjas: cleaned })
         });
         closeModal();
-        await loadHorario();
+        invalidateTabs("horario");
+        await loadHorario(true);
         showToast("Franjas horarias actualizadas.");
       } catch (err) {
         showToast(err.message, true);
@@ -580,7 +763,8 @@
           method: "POST",
           body: JSON.stringify(parsed)
         });
-        await loadHorario();
+        invalidateTabs("horario");
+        await loadHorario(true);
         showToast("Plantilla de horario importada.");
       } catch (err) {
         showToast(err.message || "Archivo JSON inválido.", true);
@@ -590,9 +774,15 @@
   }
 
   // --- CALENDARIO ---
-  async function loadCalendario() {
+  async function loadCalendario(force = false) {
+    if (!force && isTabFresh("calendario")) {
+      renderCalendario();
+      return;
+    }
     const data = await apiFetch("/api/eventos");
     state.eventos = data.eventos || [];
+    state.loaded.calendario = true;
+    state.lastFetched.calendario = Date.now();
     const serverCats = data.categorias || CATEGORY_ORDER;
 
     for (const cat of serverCats) {
@@ -756,7 +946,8 @@
       btn.addEventListener("click", async () => {
         try {
           await apiFetch(`/api/eventos/${encodeURIComponent(btn.dataset.del)}`, { method: "DELETE" });
-          await loadCalendario();
+          invalidateTabs("calendario", "dashboard");
+          await loadCalendario(true);
           showToast("Evento eliminado.");
         } catch (err) {
           showToast(err.message, true);
@@ -858,7 +1049,8 @@
           state.calMonth = m;
         }
         closeModal();
-        await loadCalendario();
+        invalidateTabs("calendario", "dashboard");
+        await loadCalendario(true);
       } catch (err) {
         showToast(err.message, true);
       }
@@ -866,9 +1058,15 @@
   }
 
   // --- TO-DO LIST ---
-  async function loadTareas() {
+  async function loadTareas(force = false) {
+    if (!force && isTabFresh("todo")) {
+      renderTareas();
+      return;
+    }
     const data = await apiFetch("/api/tareas");
     state.tareas = data || { activas: [], archivadas: [] };
+    state.loaded.todo = true;
+    state.lastFetched.todo = Date.now();
     renderTareas();
   }
 
@@ -906,7 +1104,8 @@
             method: "PATCH",
             body: JSON.stringify({ tachada: chk.checked })
           });
-          await loadTareas();
+          invalidateTabs("todo", "dashboard");
+          await loadTareas(true);
         } catch (err) {
           showToast(err.message, true);
         }
@@ -920,7 +1119,8 @@
             method: "PATCH",
             body: JSON.stringify({ archivada: true })
           });
-          await loadTareas();
+          invalidateTabs("todo", "dashboard");
+          await loadTareas(true);
           showToast("Tarea archivada.");
         } catch (err) {
           showToast(err.message, true);
@@ -934,7 +1134,8 @@
           await apiFetch(`/api/tareas/${encodeURIComponent(btn.dataset.delTask)}`, {
             method: "DELETE"
           });
-          await loadTareas();
+          invalidateTabs("todo", "dashboard");
+          await loadTareas(true);
           showToast("Tarea eliminada.");
         } catch (err) {
           showToast(err.message, true);
@@ -985,11 +1186,44 @@
 
   // --- INIT & EVENT WIRING ---
   function bindEvents() {
+    const pinForm = document.getElementById("pin-form");
+    if (pinForm) {
+      pinForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const pinInput = document.getElementById("pin-input");
+        const submitBtn = document.getElementById("pin-submit");
+        const pin = (pinInput ? pinInput.value : "").trim();
+        if (!pin) return;
+
+        if (submitBtn) submitBtn.disabled = true;
+        try {
+          const res = await apiFetch("/api/auth/login", {
+            method: "POST",
+            body: JSON.stringify({ pin }),
+            skipAuth: true
+          });
+          setAuthToken(res.token || "");
+          if (pinInput) pinInput.value = "";
+          unlockApp(res.pin_required);
+          switchTab(state.activeTab, true);
+        } catch (err) {
+          showPinScreen(err.message || "PIN incorrecto.");
+        } finally {
+          if (submitBtn) submitBtn.disabled = false;
+        }
+      });
+    }
+
+    const lockBtn = document.getElementById("btn-lock");
+    if (lockBtn) {
+      lockBtn.addEventListener("click", () => lockApp());
+    }
+
     document.querySelectorAll(".nav-btn").forEach((btn) => {
       btn.addEventListener("click", () => switchTab(btn.dataset.tab));
     });
 
-    document.getElementById("btn-refresh").addEventListener("click", () => refreshAll(false));
+    document.getElementById("btn-refresh").addEventListener("click", () => refreshAll(true, false));
 
     document.getElementById("btn-view-day").addEventListener("click", () => {
       state.horarioMode = "day";
@@ -1058,7 +1292,8 @@
         todoForm.reset();
         document.getElementById("todo-input-prioridad").value = "Media";
         toggleTodoForm(false);
-        await loadTareas();
+        invalidateTabs("todo", "dashboard");
+        await loadTareas(true);
         showToast("Tarea guardada.");
       } catch (err) {
         showToast(err.message, true);
@@ -1076,18 +1311,36 @@
     });
 
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden && !isUserEditing()) {
-        refreshAll(true);
+      if (!document.hidden && !isUserEditing() && !isAppLocked() && !isTabFresh(state.activeTab)) {
+        refreshAll(false, true);
       }
     });
-    window.addEventListener("online", () => refreshAll(true));
-    window.addEventListener("offline", () => setSyncState("offline", "Sin conexión"));
-
-    state.syncTimer = setInterval(() => {
-      if (!document.hidden && navigator.onLine && !isUserEditing()) {
-        refreshAll(true);
+    window.addEventListener("online", () => {
+      if (!isAppLocked() && !isTabFresh(state.activeTab)) {
+        refreshAll(false, true);
       }
-    }, 30000);
+    });
+    window.addEventListener("offline", () => setSyncState("offline", "Sin conexión"));
+  }
+
+  async function bootstrapAuth() {
+    try {
+      const status = await apiFetch("/api/auth/status");
+      if (!status.pin_required || status.authenticated) {
+        unlockApp(status.pin_required);
+        switchTab(state.activeTab, true);
+      } else {
+        setAuthToken("");
+        showPinScreen();
+      }
+    } catch {
+      if (!navigator.onLine && getAuthToken()) {
+        unlockApp(true);
+        switchTab(state.activeTab, true);
+      } else {
+        showPinScreen("No se pudo conectar con el servidor.");
+      }
+    }
   }
 
   function registerServiceWorker() {
@@ -1099,6 +1352,6 @@
   document.addEventListener("DOMContentLoaded", () => {
     bindEvents();
     registerServiceWorker();
-    switchTab("dashboard", true);
+    bootstrapAuth();
   });
 })();

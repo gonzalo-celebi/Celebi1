@@ -1,12 +1,15 @@
-const SHELL_CACHE = "celebi-shell-v1";
-const API_CACHE = "celebi-api-v1";
+const SHELL_CACHE = "celebi-shell-v3";
+const API_CACHE = "celebi-api-v3";
 
 const SHELL_ASSETS = [
   "/",
   "/styles.css",
   "/app.js",
   "/manifest.json",
-  "/icon.svg"
+  "/celebi.png",
+  "/celebi-192.png",
+  "/celebi-maskable.png",
+  "/celebi.ico"
 ];
 
 self.addEventListener("install", (event) => {
@@ -36,6 +39,10 @@ self.addEventListener("fetch", (event) => {
 
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) {
+    return;
+  }
+
+  if (url.pathname.startsWith("/api/auth/")) {
     return;
   }
 

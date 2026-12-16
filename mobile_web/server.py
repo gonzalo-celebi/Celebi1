@@ -1,11 +1,14 @@
 from contextlib import asynccontextmanager
 from datetime import datetime
+import hashlib
+import hmac
+import logging
 import os
 from pathlib import Path
 import sys
 from typing import Any, Optional
 
-from fastapi import Body, FastAPI, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
@@ -18,6 +21,8 @@ if str(RAIZ_PROYECTO) not in sys.path:
 
 import base_datos
 
+logger = logging.getLogger("celebi.web")
+
 DIAS_SEMANA = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
 MESES = [
     "", "enero", "febrero", "marzo", "abril", "mayo", "junio",
@@ -26,6 +31,57 @@ MESES = [
 CATEGORIAS_POR_DEFECTO = ["Examen", "Entrega", "Prácticas", "Fútbol", "Otro"]
 PRIORIDADES_VALIDAS = {"Alta", "Media", "Baja"}
 ASIGNATURAS_BASE = ["APMD", "BDNR", "PBDA", "PSAL", "ENGL"]
+
+_bd_inicializada = False
+
+
+def _obtener_pin_configurado() -> str:
+    if "CELEBI_PIN" not in os.environ:
+        return "1234"
+    return os.environ["CELEBI_PIN"].strip()
+
+
+def _generar_token_sesion(pin: str) -> str:
+    secreto = os.environ.get("CELEBI_AUTH_SECRET", f"celebi-pin-token-v1:{base_datos.PROJECT_ID}")
+    return hmac.new(secreto.encode("utf-8"), pin.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _token_valido(authorization: Optional[str]) -> bool:
+    pin = _obtener_pin_configurado()
+    if not pin:
+        return True
+    if not authorization:
+        return False
+    partes = authorization.strip().split(None, 1)
+    if len(partes) != 2 or partes[0].lower() != "bearer":
+        return False
+    token = partes[1].strip()
+    if not token:
+        return False
+    return hmac.compare_digest(token, _generar_token_sesion(pin))
+
+
+def verificar_autenticacion(authorization: Optional[str] = Header(default=None)):
+    if not _token_valido(authorization):
+        raise HTTPException(
+            status_code=401,
+            detail="Autenticación requerida. Introduce el PIN de Celebi.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+
+def _asegurar_bd_inicializada():
+    global _bd_inicializada
+    if _bd_inicializada:
+        return
+    try:
+        base_datos.inicializar_bd()
+        _bd_inicializada = True
+    except Exception as err:
+        raise HTTPException(
+            status_code=503,
+            detail=f"No se pudo conectar con Firestore ({err}). Verifica las credenciales del servicio.",
+        ) from err
 
 
 def _formatear_fecha_con_dia(fecha_str: str) -> str:
@@ -88,6 +144,10 @@ def _generar_mensaje_celebi(examenes: int, entregas: int, practicas: int, tareas
     )
 
 
+class PinLoginPayload(BaseModel):
+    pin: str
+
+
 class CeldaHorarioPayload(BaseModel):
     dia: str
     hora: str
@@ -131,7 +191,13 @@ class TareaPatchPayload(BaseModel):
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    base_datos.inicializar_bd()
+    global _bd_inicializada
+    _bd_inicializada = False
+    try:
+        base_datos.inicializar_bd()
+        _bd_inicializada = True
+    except Exception as err:
+        logger.warning("No se pudo inicializar Firestore al arrancar: %s", err)
     yield
 
 
@@ -157,7 +223,7 @@ def _archivo_pwa(nombre: str, media_type: Optional[str] = None, headers: Optiona
     return FileResponse(ruta, media_type=media_type, headers=headers)
 
 
-# --- RUTAS ESTÁTICAS PWA (EXPLÍCITAS PARA NO EXPONER EL REPOSITORIO) ---
+# --- RUTAS ESTÁTICAS PWA Y HEALTHCHECK PÚBLICO ---
 
 @app.get("/", include_in_schema=False)
 def pwa_index():
@@ -188,14 +254,96 @@ def pwa_sw():
     )
 
 
-@app.get("/icon.svg", include_in_schema=False)
-def pwa_icon():
-    return _archivo_pwa("icon.svg", media_type="image/svg+xml")
+@app.get("/celebi.png", include_in_schema=False)
+def pwa_celebi_png():
+    for ruta in (
+        RAIZ_PROYECTO / "Celebi.png",
+        DIR_STATIC / "celebi.png",
+        RAIZ_PROYECTO / "celebi.png",
+    ):
+        if ruta.is_file():
+            return FileResponse(ruta, media_type="image/png")
+    raise HTTPException(status_code=404, detail="Icono celebi.png no encontrado")
 
 
-# --- ENDPOINTS API REST ---
+@app.get("/celebi-192.png", include_in_schema=False)
+def pwa_celebi_192():
+    for ruta in (
+        DIR_STATIC / "celebi-192.png",
+        DIR_STATIC / "celebi.png",
+    ):
+        if ruta.is_file():
+            return FileResponse(ruta, media_type="image/png")
+    raise HTTPException(status_code=404, detail="Icono celebi-192.png no encontrado")
 
-@app.get("/api/health")
+
+@app.get("/celebi-maskable.png", include_in_schema=False)
+def pwa_celebi_maskable():
+    for ruta in (
+        DIR_STATIC / "celebi-maskable.png",
+        DIR_STATIC / "celebi.png",
+    ):
+        if ruta.is_file():
+            return FileResponse(ruta, media_type="image/png")
+    raise HTTPException(status_code=404, detail="Icono celebi-maskable.png no encontrado")
+
+
+@app.get("/celebi.ico", include_in_schema=False)
+@app.get("/favicon.ico", include_in_schema=False)
+def pwa_celebi_ico():
+    for ruta in (
+        RAIZ_PROYECTO / "Celebi.ico",
+        DIR_STATIC / "celebi.ico",
+        RAIZ_PROYECTO / "celebi.ico",
+    ):
+        if ruta.is_file():
+            return FileResponse(ruta, media_type="image/x-icon")
+    raise HTTPException(status_code=404, detail="Icono Celebi.ico no encontrado")
+
+
+@app.get("/healthz", include_in_schema=False)
+def cloud_run_healthz():
+    return {"status": "ok"}
+
+
+# --- AUTENTICACIÓN PIN PÚBLICA ---
+
+@app.get("/api/auth/status")
+def api_auth_status(authorization: Optional[str] = Header(default=None)):
+    pin = _obtener_pin_configurado()
+    return {
+        "pin_required": bool(pin),
+        "authenticated": _token_valido(authorization),
+    }
+
+
+@app.post("/api/auth/login")
+def api_auth_login(payload: PinLoginPayload):
+    pin_config = _obtener_pin_configurado()
+    if not pin_config:
+        return {
+            "authenticated": True,
+            "pin_required": False,
+            "token": "",
+        }
+    if not hmac.compare_digest(payload.pin.strip(), pin_config):
+        raise HTTPException(status_code=401, detail="PIN incorrecto.")
+    return {
+        "authenticated": True,
+        "pin_required": True,
+        "token": _generar_token_sesion(pin_config),
+    }
+
+
+# --- ENDPOINTS API REST PROTEGIDOS ---
+
+api_router = APIRouter(
+    prefix="/api",
+    dependencies=[Depends(verificar_autenticacion), Depends(_asegurar_bd_inicializada)],
+)
+
+
+@api_router.get("/health")
 def api_health():
     return {
         "status": "ok",
@@ -204,7 +352,7 @@ def api_health():
     }
 
 
-@app.get("/api/dashboard")
+@api_router.get("/dashboard")
 def api_dashboard():
     hoy = datetime.now()
     dia_semana_hoy = DIAS_SEMANA[hoy.weekday()].lower()
@@ -294,12 +442,12 @@ def _construir_respuesta_horario():
     }
 
 
-@app.get("/api/horario")
+@api_router.get("/horario")
 def api_get_horario():
     return _construir_respuesta_horario()
 
 
-@app.put("/api/horario/celda")
+@api_router.put("/horario/celda")
 def api_put_celda_horario(payload: CeldaHorarioPayload):
     dia = payload.dia.strip()
     hora = payload.hora.strip()
@@ -318,7 +466,7 @@ def api_put_celda_horario(payload: CeldaHorarioPayload):
     return {"ok": True, "deleted": False, "dia": dia, "hora": hora, "asignatura": asignatura}
 
 
-@app.put("/api/horario/franjas")
+@api_router.put("/horario/franjas")
 def api_put_franjas(payload: FranjasUpdatePayload):
     try:
         base_datos.guardar_franjas_horarias([item.model_dump() for item in payload.franjas])
@@ -327,12 +475,12 @@ def api_put_franjas(payload: FranjasUpdatePayload):
     return _construir_respuesta_horario()
 
 
-@app.get("/api/horario/plantilla")
+@api_router.get("/horario/plantilla")
 def api_exportar_plantilla():
     return base_datos.exportar_plantilla_horario()
 
 
-@app.post("/api/horario/plantilla")
+@api_router.post("/horario/plantilla")
 def api_importar_plantilla(datos: dict[str, Any] = Body(...)):
     try:
         n_franjas, n_clases = base_datos.importar_plantilla_horario(datos)
@@ -345,7 +493,7 @@ def api_importar_plantilla(datos: dict[str, Any] = Body(...)):
     }
 
 
-@app.get("/api/eventos")
+@api_router.get("/eventos")
 def api_get_eventos(
     fecha: Optional[str] = Query(default=None),
     mes: Optional[str] = Query(default=None),
@@ -367,7 +515,7 @@ def api_get_eventos(
     }
 
 
-@app.post("/api/eventos", status_code=201)
+@api_router.post("/eventos", status_code=201)
 def api_post_evento(payload: EventoCreatePayload):
     fecha = _validar_fecha_iso(payload.fecha)
     titulo = payload.titulo.strip()
@@ -389,7 +537,7 @@ def api_post_evento(payload: EventoCreatePayload):
     }
 
 
-@app.put("/api/eventos/{id_evento}")
+@api_router.put("/eventos/{id_evento}")
 def api_put_evento(id_evento: str, payload: EventoUpdatePayload):
     titulo = payload.titulo.strip()
     hora = payload.hora.strip()
@@ -414,13 +562,13 @@ def api_put_evento(id_evento: str, payload: EventoUpdatePayload):
     }
 
 
-@app.delete("/api/eventos/{id_evento}")
+@api_router.delete("/eventos/{id_evento}")
 def api_delete_evento(id_evento: str):
     base_datos.eliminar_evento(id_evento)
     return {"ok": True, "id": id_evento}
 
 
-@app.get("/api/tareas")
+@api_router.get("/tareas")
 def api_get_tareas():
     base_datos.purgar_tareas_viejas()
     activas = [
@@ -448,7 +596,7 @@ def api_get_tareas():
     return {"activas": activas, "archivadas": archivadas}
 
 
-@app.post("/api/tareas", status_code=201)
+@api_router.post("/tareas", status_code=201)
 def api_post_tarea(payload: TareaCreatePayload):
     texto = payload.texto.strip()
     prioridad = payload.prioridad.strip()
@@ -473,7 +621,7 @@ def api_post_tarea(payload: TareaCreatePayload):
     }
 
 
-@app.patch("/api/tareas/{id_tarea}")
+@api_router.patch("/tareas/{id_tarea}")
 def api_patch_tarea(id_tarea: str, payload: TareaPatchPayload):
     if payload.tachada is None and payload.archivada is None:
         raise HTTPException(status_code=400, detail="Debes indicar 'tachada' o 'archivada'.")
@@ -489,15 +637,18 @@ def api_patch_tarea(id_tarea: str, payload: TareaPatchPayload):
     return {"ok": True, "id": id_tarea}
 
 
-@app.delete("/api/tareas/{id_tarea}")
+@api_router.delete("/tareas/{id_tarea}")
 def api_delete_tarea(id_tarea: str):
     base_datos.eliminar_tarea(id_tarea)
     return {"ok": True, "id": id_tarea}
+
+
+app.include_router(api_router)
 
 
 if __name__ == "__main__":
     uvicorn.run(
         app,
         host=os.environ.get("HOST", "0.0.0.0"),
-        port=int(os.environ.get("PORT", "8000")),
+        port=int(os.environ.get("PORT", "8080")),
     )
