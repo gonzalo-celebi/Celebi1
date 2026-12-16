@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#242824">
+  <meta name="description" content="Celebi: organizador académico sincronizado con horario semanal, calendario de exámenes y entregas, y lista de tareas.">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Celebi">
+  <title>Celebi — Organizador Académico</title>
+  <link rel="manifest" href="/manifest.json">
+  <link rel="icon" type="image/svg+xml" href="/icon.svg">
+  <link rel="apple-touch-icon" href="/icon.svg">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <img src="/icon.svg" alt="" class="brand-icon" width="32" height="32">
+        <div class="brand-text">
+          <h1>Celebi</h1>
+          <span class="brand-sub" id="topbar-subtitle">Resumen de 7 días</span>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <span class="sync-pill" id="sync-pill" data-state="synced" aria-live="polite">
+          <span class="sync-dot" aria-hidden="true"></span>
+          <span id="sync-label">Sincronizado</span>
+        </span>
+        <button type="button" class="icon-btn" id="btn-refresh" title="Actualizar desde la nube" aria-label="Actualizar desde la nube">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
+            <polyline points="21 3 21 9 15 9"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <nav class="app-nav" aria-label="Navegación principal">
+      <button type="button" class="nav-btn is-active" data-tab="dashboard" id="nav-dashboard">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="3" width="7" height="9" rx="2"/>
+          <rect x="14" y="3" width="7" height="5" rx="2"/>
+          <rect x="14" y="12" width="7" height="9" rx="2"/>
+          <rect x="3" y="16" width="7" height="5" rx="2"/>
+        </svg>
+        <span>Resumen</span>
+      </button>
+      <button type="button" class="nav-btn" data-tab="horario" id="nav-horario">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="9"/>
+          <polyline points="12 7 12 12 15.5 14"/>
+        </svg>
+        <span>Horario</span>
+      </button>
+      <button type="button" class="nav-btn" data-tab="calendario" id="nav-calendario">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="4" width="18" height="18" rx="2"/>
+          <line x1="16" y1="2" x2="16" y2="6"/>
+          <line x1="8" y1="2" x2="8" y2="6"/>
+          <line x1="3" y1="10" x2="21" y2="10"/>
+        </svg>
+        <span>Calendario</span>
+      </button>
+      <button type="button" class="nav-btn" data-tab="todo" id="nav-todo">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="9 11 12 14 22 4"/>
+          <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/>
+        </svg>
+        <span>Tareas</span>
+      </button>
+    </nav>
+
+    <main class="app-main">
+      <!-- RESUMEN -->
+      <section class="view is-active" id="view-dashboard" aria-labelledby="nav-dashboard">
+        <p class="date-banner" id="dash-date">Cargando fecha…</p>
+
+        <article class="companion-card">
+          <div class="companion-avatar" aria-hidden="true">
+            <img src="/icon.svg" alt="" width="56" height="56">
+          </div>
+          <div class="companion-content">
+            <p class="companion-message" id="dash-message">Analizando tus próximos 7 días…</p>
+            <div class="companion-stats" id="dash-counts"></div>
+          </div>
+        </article>
+
+        <div class="dashboard-sections">
+          <section class="summary-section" data-accent="exam">
+            <h2 class="section-heading">Exámenes (Próximos 7 días)</h2>
+            <div class="card-list" id="sec-examenes"></div>
+          </section>
+
+          <section class="summary-section" data-accent="delivery">
+            <h2 class="section-heading">Entregas (Próximos 7 días)</h2>
+            <div class="card-list" id="sec-entregas"></div>
+          </section>
+
+          <section class="summary-section" data-accent="practice">
+            <h2 class="section-heading">Prácticas (Próximos 7 días)</h2>
+            <div class="card-list" id="sec-practicas"></div>
+          </section>
+
+          <section class="summary-section" data-accent="task">
+            <h2 class="section-heading">Tareas próximas (To-Do List)</h2>
+            <div class="card-list" id="sec-tareas"></div>
+          </section>
+        </div>
+      </section>
+
+      <!-- HORARIO -->
+      <section class="view" id="view-horario" aria-labelledby="nav-horario" hidden>
+        <div class="toolbar">
+          <div class="segmented" role="group" aria-label="Modo de vista">
+            <button type="button" class="seg-btn is-active" id="btn-view-day">Día</button>
+            <button type="button" class="seg-btn" id="btn-view-week">Semana</button>
+          </div>
+          <div class="toolbar-actions">
+            <button type="button" class="btn btn-secondary" id="btn-edit-franjas">Franjas</button>
+            <button type="button" class="btn btn-secondary" id="btn-export-plantilla">Exportar</button>
+            <button type="button" class="btn btn-secondary" id="btn-import-plantilla">Importar</button>
+            <input type="file" id="input-import-plantilla" accept=".json,application/json" hidden>
+          </div>
+        </div>
+
+        <div class="day-pills" id="horario-day-tabs" role="tablist" aria-label="Días de la semana"></div>
+
+        <div class="schedule-hint">Toca cualquier bloque para asignar, cambiar o borrar una asignatura.</div>
+
+        <div class="schedule-day-list" id="horario-day-list"></div>
+
+        <div class="schedule-week-wrap" id="horario-week-wrap" hidden>
+          <div class="schedule-week-grid" id="horario-week-grid"></div>
+        </div>
+      </section>
+
+      <!-- CALENDARIO -->
+      <section class="view" id="view-calendario" aria-labelledby="nav-calendario" hidden>
+        <div class="cal-layout">
+          <div class="cal-card">
+            <div class="cal-header">
+              <div class="cal-nav-group">
+                <button type="button" class="icon-btn" id="cal-prev" aria-label="Mes anterior">‹</button>
+                <h2 class="cal-month-title" id="cal-month-label">Diciembre 2026</h2>
+                <button type="button" class="icon-btn" id="cal-next" aria-label="Mes siguiente">›</button>
+              </div>
+              <button type="button" class="btn btn-secondary btn-sm" id="cal-today">Hoy</button>
+            </div>
+
+            <div class="cal-weekdays" aria-hidden="true">
+              <span>Lun</span>
+              <span>Mar</span>
+              <span>Mié</span>
+              <span>Jue</span>
+              <span>Vie</span>
+              <span class="is-weekend">Sáb</span>
+              <span class="is-weekend">Dom</span>
+            </div>
+
+            <div class="cal-grid" id="cal-grid" role="grid" aria-label="Calendario mensual"></div>
+
+            <div class="cal-filters-wrap">
+              <span class="filter-title">Filtros de visibilidad</span>
+              <div class="cal-filters" id="cal-filters"></div>
+            </div>
+          </div>
+
+          <div class="cal-panel">
+            <div class="cal-panel-header">
+              <h2 class="cal-selected-title" id="cal-selected-label">Selecciona un día</h2>
+              <button type="button" class="btn btn-primary btn-sm" id="btn-new-event">+ Evento</button>
+            </div>
+            <div class="card-list" id="cal-events-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TO-DO LIST -->
+      <section class="view" id="view-todo" aria-labelledby="nav-todo" hidden>
+        <div class="todo-header">
+          <h2 class="section-heading-plain">Lista de tareas</h2>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-toggle-todo-form">+ Nueva tarea</button>
+        </div>
+
+        <form class="todo-form surface-card" id="todo-form" hidden>
+          <div class="form-row">
+            <label class="field-group field-grow">
+              <span class="field-label">Tarea</span>
+              <input type="text" id="todo-input-texto" class="field-input" placeholder="Ej: Terminar práctica de BDNR" required maxlength="200">
+            </label>
+          </div>
+          <div class="form-row form-row-split">
+            <label class="field-group">
+              <span class="field-label">Fecha límite (opcional)</span>
+              <input type="date" id="todo-input-fecha" class="field-input">
+            </label>
+            <label class="field-group">
+              <span class="field-label">Prioridad</span>
+              <select id="todo-input-prioridad" class="field-input">
+                <option value="Alta">Alta</option>
+                <option value="Media" selected>Media</option>
+                <option value="Baja">Baja</option>
+              </select>
+            </label>
+          </div>
+          <div class="form-actions">
+            <button type="button" class="btn btn-secondary" id="btn-cancel-todo">Cancelar</button>
+            <button type="submit" class="btn btn-primary">Guardar tarea</button>
+          </div>
+        </form>
+
+        <div class="todo-groups" id="todo-groups">
+          <section class="todo-group surface-card" data-prio="Alta" id="todo-box-Alta" hidden>
+            <h3 class="prio-title">Prioridad Alta</h3>
+            <div class="todo-items" id="todo-list-Alta"></div>
+          </section>
+          <section class="todo-group surface-card" data-prio="Media" id="todo-box-Media" hidden>
+            <h3 class="prio-title">Prioridad Media</h3>
+            <div class="todo-items" id="todo-list-Media"></div>
+          </section>
+          <section class="todo-group surface-card" data-prio="Baja" id="todo-box-Baja" hidden>
+            <h3 class="prio-title">Prioridad Baja</h3>
+            <div class="todo-items" id="todo-list-Baja"></div>
+          </section>
+        </div>
+
+        <p class="empty-state" id="todo-empty" hidden>No tienes tareas activas. ¡Todo al día!</p>
+
+        <details class="surface-card archived-details" id="todo-archived-details" hidden>
+          <summary class="archived-summary">Completadas y archivadas (<span id="todo-archived-count">0</span>)</summary>
+          <div class="todo-items" id="todo-list-Archivadas"></div>
+        </details>
+      </section>
+    </main>
+  </div>
+
+  <!-- MODAL REUTILIZABLE -->
+  <div class="modal-backdrop" id="modal-backdrop" hidden>
+    <div class="modal-dialog" id="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <div class="modal-header">
+        <h2 class="modal-title" id="modal-title">Editar</h2>
+        <button type="button" class="icon-btn" id="modal-close" aria-label="Cerrar">✕</button>
+      </div>
+      <div class="modal-body" id="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- NOTIFICACIONES -->
+  <div class="toast-container" id="toast-container" aria-live="polite"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

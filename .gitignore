@@ -1,0 +1,35 @@
+# Secrets & credentials
+firebase_key.json
+*firebase-adminsdk*.json
+*service-account*.json
+.env
+.env.*
+
+# Local databases
+*.db
+*.sqlite
+*.sqlite3
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Virtual environments & build outputs
+.venv/
+venv/
+env/
+ENV/
+build/
+dist/
+*.egg-info/
+*.spec
+
+# Python / IDE / OS artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

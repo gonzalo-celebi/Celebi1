@@ -1,7 +1,26 @@
+import json
+import os
 import sqlite3
-from datetime import datetime, timedelta
+import urllib.parse
+from datetime import datetime, timedelta, timezone
+
+try:
+    from google.cloud.firestore_v1.base_query import FieldFilter as _FirestoreFieldFilter
+except ImportError:
+    class _FirestoreFieldFilter:
+        def __init__(self, field_path, op_string, value):
+            self.field_path = field_path
+            self.op_string = op_string
+            self.value = value
+
 
 DB_PATH = "celebi.db"
+PROJECT_ID = os.environ.get("CELEBI_FIRESTORE_PROJECT", "celebi-517922")
+DATABASE_ID = os.environ.get("CELEBI_FIRESTORE_DATABASE", "(default)")
+FIREBASE_KEY_PATH = os.environ.get(
+    "CELEBI_FIREBASE_KEY",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "firebase_key.json"),
+)
 
 DIAS_SEMANA_HORARIO = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes"]
 
@@ -17,263 +36,594 @@ FRANJAS_POR_DEFECTO = [
     ("18:30-19:40", 0),
 ]
 
+_TAMANO_LOTE_FIRESTORE = 400
+_cliente_firestore = None
+
+
+def establecer_cliente_firestore(cliente):
+    """Permite inyectar un cliente Firestore (útil para pruebas automatizadas)."""
+    global _cliente_firestore
+    _cliente_firestore = cliente
+
+
+def reiniciar_cliente_firestore():
+    """Limpia el cliente Firestore en caché para forzar una nueva conexión."""
+    global _cliente_firestore
+    _cliente_firestore = None
+
+
+def _ahora_iso():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _clave_doc(*partes):
+    return "__".join(urllib.parse.quote(str(parte), safe="") for parte in partes)
+
+
+def _aplicar_filtro(query, campo, operador, valor):
+    return query.where(filter=_FirestoreFieldFilter(campo, operador, valor))
+
+
+def _ejecutar_lote(db, operaciones):
+    if not operaciones:
+        return
+    for inicio in range(0, len(operaciones), _TAMANO_LOTE_FIRESTORE):
+        lote = db.batch()
+        for operacion in operaciones[inicio:inicio + _TAMANO_LOTE_FIRESTORE]:
+            tipo = operacion[0]
+            if tipo == "set":
+                lote.set(operacion[1], operacion[2])
+            elif tipo == "update":
+                lote.update(operacion[1], operacion[2])
+            elif tipo == "delete":
+                lote.delete(operacion[1])
+        lote.commit()
+
 
 def conectar():
-    return sqlite3.connect(DB_PATH)
+    """Conecta a Google Cloud Firestore (proyecto celebi-517922, base (default))."""
+    global _cliente_firestore
+    if _cliente_firestore is not None:
+        return _cliente_firestore
+
+    from google.cloud import firestore
+
+    error_adc = None
+    try:
+        cliente = firestore.Client(project=PROJECT_ID, database=DATABASE_ID)
+        _cliente_firestore = cliente
+        return cliente
+    except Exception as err:
+        error_adc = err
+
+    rutas_candidatas = []
+    for ruta in [
+        FIREBASE_KEY_PATH,
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "firebase_key.json"),
+        os.path.abspath("firebase_key.json"),
+    ]:
+        if ruta and ruta not in rutas_candidatas:
+            rutas_candidatas.append(ruta)
+
+    for ruta in rutas_candidatas:
+        if os.path.isfile(ruta):
+            try:
+                from google.oauth2 import service_account
+                credenciales = service_account.Credentials.from_service_account_file(ruta)
+                cliente = firestore.Client(
+                    project=PROJECT_ID,
+                    database=DATABASE_ID,
+                    credentials=credenciales,
+                )
+                _cliente_firestore = cliente
+                return cliente
+            except Exception as err_clave:
+                raise RuntimeError(
+                    f"No se pudo conectar a Firestore con ADC ({error_adc}) ni con '{ruta}' ({err_clave})."
+                ) from err_clave
+
+    raise RuntimeError(
+        "No se encontraron credenciales de Google Cloud Firestore. "
+        "Ejecuta 'gcloud auth application-default login' o coloca 'firebase_key.json' en la raíz del proyecto."
+    ) from error_adc
+
+
+obtener_db = conectar
+
+
+def _coleccion_tiene_datos(db, nombre_coleccion):
+    return any(True for _ in db.collection(nombre_coleccion).limit(1).stream())
+
+
+def migrate_local_to_firestore(sqlite_path=None, json_path=None):
+    """
+    Migra una sola vez los datos locales (SQLite celebi.db y/o plantilla JSON)
+    a Firestore cuando las colecciones en la nube están vacías.
+    """
+    db = conectar()
+    conteos = {
+        "eventos": 0,
+        "tareas": 0,
+        "horario": 0,
+        "franjas_horarias": 0,
+        "configuracion": 0,
+    }
+
+    for col in ("eventos", "tareas", "horario", "franjas_horarias"):
+        if _coleccion_tiene_datos(db, col):
+            return {
+                "migrated": False,
+                "reason": "cloud_not_empty",
+                "counts": conteos,
+            }
+
+    ruta_sqlite = sqlite_path
+    if ruta_sqlite is None:
+        for candidata in [
+            DB_PATH,
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "celebi.db"),
+        ]:
+            if candidata and os.path.isfile(candidata):
+                ruta_sqlite = candidata
+                break
+
+    operaciones = []
+    claves_config_migradas = set()
+
+    if ruta_sqlite and os.path.isfile(ruta_sqlite):
+        conexion = sqlite3.connect(ruta_sqlite)
+        try:
+            cursor = conexion.cursor()
+            cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            tablas = {fila[0] for fila in cursor.fetchall()}
+
+            if "eventos" in tablas:
+                cursor.execute("SELECT fecha, titulo, hora, categoria FROM eventos ORDER BY id ASC")
+                for fecha, titulo, hora, categoria in cursor.fetchall():
+                    ref = db.collection("eventos").document()
+                    operaciones.append(("set", ref, {
+                        "fecha": str(fecha or ""),
+                        "titulo": str(titulo or ""),
+                        "hora": str(hora or ""),
+                        "categoria": str(categoria or "Otro"),
+                        "creado_en": _ahora_iso(),
+                    }))
+                    conteos["eventos"] += 1
+
+            if "tareas" in tablas:
+                cursor.execute(
+                    "SELECT texto, prioridad, fecha_limite, tachada, archivada, fecha_archivada FROM tareas ORDER BY id ASC"
+                )
+                for texto, prioridad, fecha_limite, tachada, archivada, fecha_archivada in cursor.fetchall():
+                    ref = db.collection("tareas").document()
+                    operaciones.append(("set", ref, {
+                        "texto": str(texto or ""),
+                        "prioridad": str(prioridad or "Media"),
+                        "fecha_limite": str(fecha_limite or ""),
+                        "tachada": 1 if tachada else 0,
+                        "archivada": 1 if archivada else 0,
+                        "fecha_archivada": str(fecha_archivada or ""),
+                        "creado_en": _ahora_iso(),
+                    }))
+                    conteos["tareas"] += 1
+
+            if "franjas_horarias" in tablas:
+                cursor.execute("SELECT etiqueta, orden, es_descanso FROM franjas_horarias ORDER BY orden ASC, id ASC")
+                for idx, (etiqueta, orden, es_descanso) in enumerate(cursor.fetchall()):
+                    etiqueta_limpia = str(etiqueta or "").strip()
+                    if not etiqueta_limpia:
+                        continue
+                    orden_val = int(orden) if orden is not None else idx
+                    ref = db.collection("franjas_horarias").document(f"franja_{idx:03d}")
+                    operaciones.append(("set", ref, {
+                        "etiqueta": etiqueta_limpia,
+                        "orden": orden_val,
+                        "es_descanso": 1 if es_descanso else 0,
+                    }))
+                    conteos["franjas_horarias"] += 1
+
+            if "horario" in tablas:
+                cursor.execute("SELECT dia, hora, asignatura FROM horario")
+                for dia, hora, asignatura in cursor.fetchall():
+                    if dia and hora and asignatura and str(asignatura).strip():
+                        ref = db.collection("horario").document(_clave_doc(dia, hora))
+                        operaciones.append(("set", ref, {
+                            "dia": str(dia),
+                            "hora": str(hora),
+                            "asignatura": str(asignatura).strip(),
+                        }))
+                        conteos["horario"] += 1
+
+            if "configuracion" in tablas:
+                cursor.execute("SELECT clave, valor FROM configuracion")
+                for clave, valor in cursor.fetchall():
+                    if clave:
+                        ref = db.collection("configuracion").document(_clave_doc(clave))
+                        operaciones.append(("set", ref, {
+                            "valor": "" if valor is None else str(valor),
+                        }))
+                        claves_config_migradas.add(str(clave))
+                        conteos["configuracion"] += 1
+        finally:
+            conexion.close()
+
+    ruta_json = json_path
+    if ruta_json is None and conteos["franjas_horarias"] == 0 and conteos["horario"] == 0:
+        for candidata in [
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "plantilla_horario_celebi.json"),
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "horario.json"),
+            os.path.abspath("plantilla_horario_celebi.json"),
+            os.path.abspath("horario.json"),
+        ]:
+            if os.path.isfile(candidata):
+                ruta_json = candidata
+                break
+
+    if ruta_json and os.path.isfile(ruta_json):
+        with open(ruta_json, "r", encoding="utf-8") as archivo:
+            datos_json = json.load(archivo)
+        if isinstance(datos_json, dict):
+            if "franjas" in datos_json and conteos["franjas_horarias"] == 0:
+                franjas_val, clases_val = validar_plantilla_horario(datos_json)
+                for idx, item in enumerate(franjas_val):
+                    ref = db.collection("franjas_horarias").document(f"franja_{idx:03d}")
+                    operaciones.append(("set", ref, {
+                        "etiqueta": item["etiqueta"],
+                        "orden": idx,
+                        "es_descanso": item["es_descanso"],
+                    }))
+                    conteos["franjas_horarias"] += 1
+                if conteos["horario"] == 0:
+                    for dia, hora, asignatura in clases_val:
+                        ref = db.collection("horario").document(_clave_doc(dia, hora))
+                        operaciones.append(("set", ref, {
+                            "dia": dia,
+                            "hora": hora,
+                            "asignatura": asignatura,
+                        }))
+                        conteos["horario"] += 1
+
+            if isinstance(datos_json.get("eventos"), list) and conteos["eventos"] == 0:
+                for ev in datos_json["eventos"]:
+                    if isinstance(ev, dict) and ev.get("fecha") and ev.get("titulo"):
+                        ref = db.collection("eventos").document()
+                        operaciones.append(("set", ref, {
+                            "fecha": str(ev["fecha"]),
+                            "titulo": str(ev["titulo"]),
+                            "hora": str(ev.get("hora", "") or ""),
+                            "categoria": str(ev.get("categoria", "Otro") or "Otro"),
+                            "creado_en": _ahora_iso(),
+                        }))
+                        conteos["eventos"] += 1
+
+            if isinstance(datos_json.get("tareas"), list) and conteos["tareas"] == 0:
+                for tarea in datos_json["tareas"]:
+                    if isinstance(tarea, dict) and tarea.get("texto"):
+                        ref = db.collection("tareas").document()
+                        operaciones.append(("set", ref, {
+                            "texto": str(tarea["texto"]),
+                            "prioridad": str(tarea.get("prioridad", "Media") or "Media"),
+                            "fecha_limite": str(tarea.get("fecha_limite", "") or ""),
+                            "tachada": 1 if tarea.get("tachada") else 0,
+                            "archivada": 1 if tarea.get("archivada") else 0,
+                            "fecha_archivada": str(tarea.get("fecha_archivada", "") or ""),
+                            "creado_en": _ahora_iso(),
+                        }))
+                        conteos["tareas"] += 1
+
+    total_migrado = sum(conteos.values())
+    if total_migrado == 0:
+        return {
+            "migrated": False,
+            "reason": "no_local_data",
+            "counts": conteos,
+        }
+
+    if conteos["horario"] > 0 and "horario_inicializado" not in claves_config_migradas:
+        ref_init = db.collection("configuracion").document(_clave_doc("horario_inicializado"))
+        operaciones.append(("set", ref_init, {"valor": "1"}))
+        conteos["configuracion"] += 1
+
+    if "migracion_local_completada" not in claves_config_migradas:
+        ref_mig = db.collection("configuracion").document(_clave_doc("migracion_local_completada"))
+        operaciones.append(("set", ref_mig, {"valor": "1"}))
+        conteos["configuracion"] += 1
+
+    _ejecutar_lote(db, operaciones)
+    return {
+        "migrated": True,
+        "counts": conteos,
+    }
 
 
 def inicializar_bd():
-    conexion = conectar()
-    cursor = conexion.cursor()
+    """Inicializa Firestore, ejecuta la migración local única si aplica y siembra franjas por defecto."""
+    db = conectar()
 
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS eventos (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            fecha TEXT NOT NULL,
-            titulo TEXT NOT NULL,
-            hora TEXT,
-            categoria TEXT NOT NULL
-        )
-    """)
+    if obtener_config("migracion_local_completada") != "1":
+        migrate_local_to_firestore()
 
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS tareas (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            texto TEXT NOT NULL,
-            prioridad TEXT NOT NULL,
-            fecha_limite TEXT,
-            tachada INTEGER DEFAULT 0,
-            archivada INTEGER DEFAULT 0,
-            fecha_archivada TEXT
-        )
-    """)
-
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS horario (
-            dia TEXT,
-            hora TEXT,
-            asignatura TEXT,
-            PRIMARY KEY (dia, hora)
-        )
-    """)
-
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS franjas_horarias (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            etiqueta TEXT NOT NULL UNIQUE,
-            orden INTEGER NOT NULL,
-            es_descanso INTEGER NOT NULL DEFAULT 0
-        )
-    """)
-
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS configuracion (
-            clave TEXT PRIMARY KEY,
-            valor TEXT
-        )
-    """)
-
-    # Migración compatible hacia atrás: sembrar franjas por defecto si la tabla está vacía
-    cursor.execute("SELECT COUNT(*) FROM franjas_horarias")
-    total_franjas = cursor.fetchone()[0]
-    if total_franjas == 0:
+    if not _coleccion_tiene_datos(db, "franjas_horarias"):
+        operaciones = []
         etiquetas_insertadas = set()
         orden = 0
         for etiqueta, es_descanso in FRANJAS_POR_DEFECTO:
-            cursor.execute(
-                "INSERT INTO franjas_horarias (etiqueta, orden, es_descanso) VALUES (?, ?, ?)",
-                (etiqueta, orden, es_descanso),
-            )
+            ref = db.collection("franjas_horarias").document(f"franja_{orden:03d}")
+            operaciones.append(("set", ref, {
+                "etiqueta": etiqueta,
+                "orden": orden,
+                "es_descanso": es_descanso,
+            }))
             etiquetas_insertadas.add(etiqueta)
             orden += 1
 
-        # Conservar franjas personalizadas que ya existieran en la tabla horario
-        cursor.execute(
-            "SELECT DISTINCT hora FROM horario WHERE hora IS NOT NULL AND TRIM(hora) != '' ORDER BY hora ASC"
-        )
-        for (hora_existente,) in cursor.fetchall():
-            hora_limpia = hora_existente.strip()
-            if hora_limpia and hora_limpia not in etiquetas_insertadas:
-                cursor.execute(
-                    "INSERT INTO franjas_horarias (etiqueta, orden, es_descanso) VALUES (?, ?, 0)",
-                    (hora_limpia, orden),
-                )
+        horas_existentes = sorted({
+            str((doc.to_dict() or {}).get("hora", "")).strip()
+            for doc in db.collection("horario").stream()
+            if str((doc.to_dict() or {}).get("hora", "")).strip()
+        })
+        for hora_limpia in horas_existentes:
+            if hora_limpia not in etiquetas_insertadas:
+                ref = db.collection("franjas_horarias").document(f"franja_{orden:03d}")
+                operaciones.append(("set", ref, {
+                    "etiqueta": hora_limpia,
+                    "orden": orden,
+                    "es_descanso": 0,
+                }))
                 etiquetas_insertadas.add(hora_limpia)
                 orden += 1
 
-    # Si ya existía un horario guardado en una BD heredada, marcarlo como inicializado
-    cursor.execute("SELECT valor FROM configuracion WHERE clave = 'horario_inicializado'")
-    if cursor.fetchone() is None:
-        cursor.execute("SELECT COUNT(*) FROM horario")
-        if cursor.fetchone()[0] > 0:
-            cursor.execute(
-                "INSERT INTO configuracion (clave, valor) VALUES ('horario_inicializado', '1')"
-            )
+        _ejecutar_lote(db, operaciones)
 
-    conexion.commit()
-    conexion.close()
+    if obtener_config("horario_inicializado") is None and _coleccion_tiene_datos(db, "horario"):
+        guardar_config("horario_inicializado", "1")
 
 
 # --- FUNCIONES DE CONFIGURACIÓN ---
 
 def obtener_config(clave, defecto=None):
-    conexion = conectar()
-    cursor = conexion.cursor()
-    cursor.execute("SELECT valor FROM configuracion WHERE clave = ?", (clave,))
-    fila = cursor.fetchone()
-    conexion.close()
-    return fila[0] if fila is not None else defecto
+    db = conectar()
+    doc = db.collection("configuracion").document(_clave_doc(clave)).get()
+    if doc.exists:
+        return (doc.to_dict() or {}).get("valor", defecto)
+    return defecto
 
 
 def guardar_config(clave, valor):
-    conexion = conectar()
-    cursor = conexion.cursor()
-    cursor.execute(
-        "REPLACE INTO configuracion (clave, valor) VALUES (?, ?)",
-        (clave, str(valor)),
-    )
-    conexion.commit()
-    conexion.close()
+    db = conectar()
+    db.collection("configuracion").document(_clave_doc(clave)).set({"valor": str(valor)})
 
 
 # --- FUNCIONES DEL CALENDARIO ---
 
 def guardar_evento(fecha, titulo, hora, categoria):
-    conexion = conectar()
-    cursor = conexion.cursor()
-    cursor.execute(
-        "INSERT INTO eventos (fecha, titulo, hora, categoria) VALUES (?, ?, ?, ?)",
-        (fecha, titulo, hora, categoria)
-    )
-    conexion.commit()
-    conexion.close()
+    db = conectar()
+    ref = db.collection("eventos").document()
+    ref.set({
+        "fecha": str(fecha),
+        "titulo": str(titulo),
+        "hora": str(hora or ""),
+        "categoria": str(categoria),
+        "creado_en": _ahora_iso(),
+    })
+    return ref.id
 
 
 def obtener_eventos_por_fecha(fecha):
-    conexion = conectar()
-    cursor = conexion.cursor()
-    cursor.execute(
-        """
-        SELECT id, titulo, hora, categoria
-        FROM eventos
-        WHERE fecha = ?
-        ORDER BY CASE WHEN hora IS NULL OR TRIM(hora) = '' THEN 1 ELSE 0 END, hora ASC, id ASC
-        """,
-        (fecha,)
-    )
-    eventos = cursor.fetchall()
-    conexion.close()
-    return eventos
+    db = conectar()
+    consulta = _aplicar_filtro(db.collection("eventos"), "fecha", "==", str(fecha))
+    registros = []
+    for doc in consulta.stream():
+        datos = doc.to_dict() or {}
+        hora = str(datos.get("hora", "") or "")
+        registros.append((
+            0 if hora.strip() else 1,
+            hora,
+            str(datos.get("creado_en", "")),
+            doc.id,
+            str(datos.get("titulo", "")),
+            hora,
+            str(datos.get("categoria", "")),
+        ))
+    registros.sort(key=lambda r: (r[0], r[1], r[2], r[3]))
+    return [(r[3], r[4], r[5], r[6]) for r in registros]
 
 
 def obtener_todos_los_eventos():
-    conexion = conectar()
-    cursor = conexion.cursor()
-    cursor.execute("SELECT fecha, categoria FROM eventos ORDER BY fecha ASC, id ASC")
-    eventos = cursor.fetchall()
-    conexion.close()
-    return eventos
+    db = conectar()
+    registros = []
+    for doc in db.collection("eventos").stream():
+        datos = doc.to_dict() or {}
+        registros.append((
+            str(datos.get("fecha", "")),
+            str(datos.get("creado_en", "")),
+            doc.id,
+            str(datos.get("categoria", "")),
+        ))
+    registros.sort(key=lambda r: (r[0], r[1], r[2]))
+    return [(r[0], r[3]) for r in registros]
+
+
+def obtener_eventos_detallados(fecha=None, mes=None):
+    """Devuelve eventos completos como diccionarios (usado por la API móvil)."""
+    db = conectar()
+    if fecha:
+        docs = _aplicar_filtro(db.collection("eventos"), "fecha", "==", str(fecha)).stream()
+    else:
+        docs = db.collection("eventos").stream()
+
+    registros = []
+    for doc in docs:
+        datos = doc.to_dict() or {}
+        fecha_doc = str(datos.get("fecha", ""))
+        if mes and not fecha_doc.startswith(str(mes)):
+            continue
+        hora = str(datos.get("hora", "") or "")
+        registros.append((
+            fecha_doc,
+            0 if hora.strip() else 1,
+            hora,
+            str(datos.get("creado_en", "")),
+            doc.id,
+            {
+                "id": doc.id,
+                "fecha": fecha_doc,
+                "titulo": str(datos.get("titulo", "")),
+                "hora": hora,
+                "categoria": str(datos.get("categoria", "")),
+            },
+        ))
+    registros.sort(key=lambda r: (r[0], r[1], r[2], r[3], r[4]))
+    return [r[5] for r in registros]
 
 
 def eliminar_evento(id_evento):
-    conexion = conectar()
-    cursor = conexion.cursor()
-    cursor.execute("DELETE FROM eventos WHERE id = ?", (id_evento,))
-    conexion.commit()
-    conexion.close()
+    db = conectar()
+    db.collection("eventos").document(str(id_evento)).delete()
 
 
-def actualizar_evento(id_evento, titulo, hora, categoria):
-    conexion = conectar()
-    cursor = conexion.cursor()
-    cursor.execute(
-        "UPDATE eventos SET titulo = ?, hora = ?, categoria = ? WHERE id = ?",
-        (titulo, hora, categoria, id_evento)
-    )
-    conexion.commit()
-    conexion.close()
+def actualizar_evento(id_evento, titulo, hora, categoria, fecha=None):
+    db = conectar()
+    ref = db.collection("eventos").document(str(id_evento))
+    if not ref.get().exists:
+        return False
+    campos = {
+        "titulo": str(titulo),
+        "hora": str(hora or ""),
+        "categoria": str(categoria),
+    }
+    if fecha is not None:
+        campos["fecha"] = str(fecha)
+    ref.update(campos)
+    return True
 
 
 # --- FUNCIONES DE LA TO-DO LIST ---
 
 def guardar_tarea(texto, prioridad, fecha_limite=""):
-    conexion = conectar()
-    cursor = conexion.cursor()
-    cursor.execute(
-        "INSERT INTO tareas (texto, prioridad, fecha_limite) VALUES (?, ?, ?)",
-        (texto, prioridad, fecha_limite)
-    )
-    conexion.commit()
-    conexion.close()
+    db = conectar()
+    ref = db.collection("tareas").document()
+    ref.set({
+        "texto": str(texto),
+        "prioridad": str(prioridad),
+        "fecha_limite": str(fecha_limite or ""),
+        "tachada": 0,
+        "archivada": 0,
+        "fecha_archivada": "",
+        "creado_en": _ahora_iso(),
+    })
+    return ref.id
+
+
+def _obtener_tareas_por_estado(archivada_valor):
+    db = conectar()
+    consulta = _aplicar_filtro(db.collection("tareas"), "archivada", "==", archivada_valor)
+    registros = []
+    for doc in consulta.stream():
+        datos = doc.to_dict() or {}
+        registros.append((
+            str(datos.get("creado_en", "")),
+            doc.id,
+            str(datos.get("texto", "")),
+            str(datos.get("prioridad", "")),
+            str(datos.get("fecha_limite", "") or ""),
+            1 if datos.get("tachada", 0) else 0,
+        ))
+    registros.sort(key=lambda r: (r[0], r[1]))
+    return [(r[1], r[2], r[3], r[4], r[5]) for r in registros]
 
 
 def obtener_tareas_activas():
-    conexion = conectar()
-    cursor = conexion.cursor()
-    cursor.execute("SELECT id, texto, prioridad, fecha_limite, tachada FROM tareas WHERE archivada = 0")
-    tareas = cursor.fetchall()
-    conexion.close()
-    return tareas
+    return _obtener_tareas_por_estado(0)
 
 
 def obtener_tareas_archivadas():
-    conexion = conectar()
-    cursor = conexion.cursor()
-    cursor.execute("SELECT id, texto, prioridad, fecha_limite, tachada FROM tareas WHERE archivada = 1")
-    tareas = cursor.fetchall()
-    conexion.close()
-    return tareas
+    return _obtener_tareas_por_estado(1)
 
 
 def alternar_tachado(id_tarea, estado_tachado):
-    conexion = conectar()
-    cursor = conexion.cursor()
-    cursor.execute("UPDATE tareas SET tachada = ? WHERE id = ?", (estado_tachado, id_tarea))
-    conexion.commit()
-    conexion.close()
+    db = conectar()
+    ref = db.collection("tareas").document(str(id_tarea))
+    if not ref.get().exists:
+        return False
+    ref.update({"tachada": 1 if estado_tachado else 0})
+    return True
 
 
 def archivar_tarea(id_tarea):
     fecha_hoy = datetime.now().strftime("%Y-%m-%d")
-    conexion = conectar()
-    cursor = conexion.cursor()
-    cursor.execute("UPDATE tareas SET archivada = 1, fecha_archivada = ? WHERE id = ?", (fecha_hoy, id_tarea))
-    conexion.commit()
-    conexion.close()
+    db = conectar()
+    ref = db.collection("tareas").document(str(id_tarea))
+    if not ref.get().exists:
+        return False
+    ref.update({"archivada": 1, "fecha_archivada": fecha_hoy})
+    return True
+
+
+def actualizar_tarea(id_tarea, tachada=None, archivada=None):
+    db = conectar()
+    ref = db.collection("tareas").document(str(id_tarea))
+    if not ref.get().exists:
+        return False
+    campos = {}
+    if tachada is not None:
+        campos["tachada"] = 1 if tachada else 0
+    if archivada is not None:
+        campos["archivada"] = 1 if archivada else 0
+        campos["fecha_archivada"] = datetime.now().strftime("%Y-%m-%d") if archivada else ""
+    if campos:
+        ref.update(campos)
+    return True
+
+
+def eliminar_tarea(id_tarea):
+    db = conectar()
+    db.collection("tareas").document(str(id_tarea)).delete()
 
 
 def purgar_tareas_viejas():
     hace_una_semana = (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d")
-    conexion = conectar()
-    cursor = conexion.cursor()
-    cursor.execute("DELETE FROM tareas WHERE archivada = 1 AND fecha_archivada <= ?", (hace_una_semana,))
-    conexion.commit()
-    conexion.close()
+    db = conectar()
+    consulta = _aplicar_filtro(db.collection("tareas"), "archivada", "==", 1)
+    operaciones = []
+    for doc in consulta.stream():
+        datos = doc.to_dict() or {}
+        fecha_arch = str(datos.get("fecha_archivada", "") or "")
+        if fecha_arch and fecha_arch <= hace_una_semana:
+            operaciones.append(("delete", doc.reference))
+    _ejecutar_lote(db, operaciones)
 
 
 # --- FUNCIONES DEL HORARIO Y FRANJAS HORARIAS ---
 
 def obtener_franjas_horarias():
-    conexion = conectar()
-    cursor = conexion.cursor()
-    cursor.execute("SELECT id, etiqueta, orden, es_descanso FROM franjas_horarias ORDER BY orden ASC, id ASC")
-    franjas = cursor.fetchall()
-    conexion.close()
-    return franjas
+    db = conectar()
+    registros = []
+    for doc in db.collection("franjas_horarias").stream():
+        datos = doc.to_dict() or {}
+        orden = int(datos.get("orden", 0))
+        registros.append((
+            orden,
+            doc.id,
+            str(datos.get("etiqueta", "")),
+            1 if datos.get("es_descanso", 0) else 0,
+        ))
+    registros.sort(key=lambda r: (r[0], r[1]))
+    return [(r[1], r[2], r[0], r[3]) for r in registros]
 
 
 def contar_clases_en_franjas(etiquetas):
     if not etiquetas:
         return 0
-    etiquetas_lista = [e for e in etiquetas if e]
-    if not etiquetas_lista:
+    etiquetas_set = {str(e) for e in etiquetas if e}
+    if not etiquetas_set:
         return 0
-    placeholders = ",".join("?" for _ in etiquetas_lista)
-    conexion = conectar()
-    cursor = conexion.cursor()
-    cursor.execute(f"SELECT COUNT(*) FROM horario WHERE hora IN ({placeholders})", tuple(etiquetas_lista))
-    total = cursor.fetchone()[0]
-    conexion.close()
+    db = conectar()
+    total = 0
+    for doc in db.collection("horario").stream():
+        datos = doc.to_dict() or {}
+        if str(datos.get("hora", "")) in etiquetas_set:
+            total += 1
     return total
 
 
@@ -310,58 +660,75 @@ def guardar_franjas_horarias(franjas):
             "es_descanso": es_descanso,
         })
 
-    conexion = conectar()
-    try:
-        cursor = conexion.cursor()
-        cursor.execute("SELECT dia, hora, asignatura FROM horario")
-        clases_actuales = cursor.fetchall()
+    db = conectar()
+    operaciones = []
 
-        cursor.execute("DELETE FROM horario")
-        for dia, hora_antigua, asignatura in clases_actuales:
-            if hora_antigua in mapa_renombres:
-                cursor.execute(
-                    "REPLACE INTO horario (dia, hora, asignatura) VALUES (?, ?, ?)",
-                    (dia, mapa_renombres[hora_antigua], asignatura),
-                )
+    docs_horario = list(db.collection("horario").stream())
+    nuevas_clases = {}
+    for doc in docs_horario:
+        datos = doc.to_dict() or {}
+        dia = str(datos.get("dia", ""))
+        hora_antigua = str(datos.get("hora", ""))
+        asignatura = str(datos.get("asignatura", ""))
+        if hora_antigua in mapa_renombres and dia and asignatura:
+            nueva_hora = mapa_renombres[hora_antigua]
+            doc_id = _clave_doc(dia, nueva_hora)
+            nuevas_clases[doc_id] = {
+                "dia": dia,
+                "hora": nueva_hora,
+                "asignatura": asignatura,
+            }
 
-        cursor.execute("DELETE FROM franjas_horarias")
-        for orden, item in enumerate(franjas_limpias):
-            cursor.execute(
-                "INSERT INTO franjas_horarias (etiqueta, orden, es_descanso) VALUES (?, ?, ?)",
-                (item["etiqueta"], orden, item["es_descanso"]),
-            )
+    for doc in docs_horario:
+        if doc.id not in nuevas_clases:
+            operaciones.append(("delete", doc.reference))
+    for doc_id, datos_clase in nuevas_clases.items():
+        operaciones.append(("set", db.collection("horario").document(doc_id), datos_clase))
 
-        conexion.commit()
-    except Exception:
-        conexion.rollback()
-        raise
-    finally:
-        conexion.close()
+    docs_franjas = list(db.collection("franjas_horarias").stream())
+    nuevas_franjas = {}
+    for orden, item in enumerate(franjas_limpias):
+        doc_id = f"franja_{orden:03d}"
+        nuevas_franjas[doc_id] = {
+            "etiqueta": item["etiqueta"],
+            "orden": orden,
+            "es_descanso": item["es_descanso"],
+        }
+
+    for doc in docs_franjas:
+        if doc.id not in nuevas_franjas:
+            operaciones.append(("delete", doc.reference))
+    for doc_id, datos_franja in nuevas_franjas.items():
+        operaciones.append(("set", db.collection("franjas_horarias").document(doc_id), datos_franja))
+
+    _ejecutar_lote(db, operaciones)
 
 
 def obtener_horario():
-    conexion = conectar()
-    cursor = conexion.cursor()
-    cursor.execute("SELECT dia, hora, asignatura FROM horario")
-    filas = cursor.fetchall()
-    conexion.close()
+    db = conectar()
+    filas = []
+    for doc in db.collection("horario").stream():
+        datos = doc.to_dict() or {}
+        dia = str(datos.get("dia", ""))
+        hora = str(datos.get("hora", ""))
+        asignatura = str(datos.get("asignatura", ""))
+        if dia and hora and asignatura:
+            filas.append((dia, hora, asignatura))
     return filas
 
 
 def guardar_clase_horario(dia, hora, asignatura):
-    conexion = conectar()
-    cursor = conexion.cursor()
-    cursor.execute("REPLACE INTO horario (dia, hora, asignatura) VALUES (?, ?, ?)", (dia, hora, asignatura))
-    conexion.commit()
-    conexion.close()
+    db = conectar()
+    db.collection("horario").document(_clave_doc(dia, hora)).set({
+        "dia": str(dia),
+        "hora": str(hora),
+        "asignatura": str(asignatura),
+    })
 
 
 def borrar_clase_horario(dia, hora):
-    conexion = conectar()
-    cursor = conexion.cursor()
-    cursor.execute("DELETE FROM horario WHERE dia = ? AND hora = ?", (dia, hora))
-    conexion.commit()
-    conexion.close()
+    db = conectar()
+    db.collection("horario").document(_clave_doc(dia, hora)).delete()
 
 
 def exportar_plantilla_horario():
@@ -370,15 +737,12 @@ def exportar_plantilla_horario():
     clases = obtener_horario()
 
     franjas_no_descanso = {etiqueta for _, etiqueta, _, es_descanso in franjas if not es_descanso}
-    clases_por_dia = {}
-    for dia in DIAS_SEMANA_HORARIO:
-        clases_por_dia[dia] = {}
+    clases_por_dia = {dia: {} for dia in DIAS_SEMANA_HORARIO}
 
     for dia, hora, asignatura in clases:
         if dia in clases_por_dia and hora in franjas_no_descanso and asignatura and str(asignatura).strip():
             clases_por_dia[dia][hora] = str(asignatura).strip()
 
-    # Eliminar días sin clases para dejar el JSON limpio (opcional o mantener solo los que tienen clases)
     clases_limpias = {dia: franjas_dia for dia, franjas_dia in clases_por_dia.items() if franjas_dia}
 
     return {
@@ -456,33 +820,49 @@ def importar_plantilla_horario(datos):
     """Importa franjas y clases semanales desde una plantilla sin tocar eventos ni tareas."""
     franjas_validadas, clases_validadas = validar_plantilla_horario(datos)
 
-    conexion = conectar()
-    try:
-        cursor = conexion.cursor()
-        cursor.execute("DELETE FROM franjas_horarias")
-        for orden, item in enumerate(franjas_validadas):
-            cursor.execute(
-                "INSERT INTO franjas_horarias (etiqueta, orden, es_descanso) VALUES (?, ?, ?)",
-                (item["etiqueta"], orden, item["es_descanso"]),
-            )
+    db = conectar()
+    operaciones = []
 
-        cursor.execute("DELETE FROM horario")
-        for dia, hora, asignatura in clases_validadas:
-            cursor.execute(
-                "REPLACE INTO horario (dia, hora, asignatura) VALUES (?, ?, ?)",
-                (dia, hora, asignatura),
-            )
+    docs_franjas = list(db.collection("franjas_horarias").stream())
+    nuevas_franjas = {}
+    for orden, item in enumerate(franjas_validadas):
+        doc_id = f"franja_{orden:03d}"
+        nuevas_franjas[doc_id] = {
+            "etiqueta": item["etiqueta"],
+            "orden": orden,
+            "es_descanso": item["es_descanso"],
+        }
 
-        cursor.execute(
-            "REPLACE INTO configuracion (clave, valor) VALUES ('horario_inicializado', '1')"
-        )
-        conexion.commit()
-        return len(franjas_validadas), len(clases_validadas)
-    except Exception:
-        conexion.rollback()
-        raise
-    finally:
-        conexion.close()
+    for doc in docs_franjas:
+        if doc.id not in nuevas_franjas:
+            operaciones.append(("delete", doc.reference))
+    for doc_id, datos_franja in nuevas_franjas.items():
+        operaciones.append(("set", db.collection("franjas_horarias").document(doc_id), datos_franja))
+
+    docs_horario = list(db.collection("horario").stream())
+    nuevas_clases = {}
+    for dia, hora, asignatura in clases_validadas:
+        doc_id = _clave_doc(dia, hora)
+        nuevas_clases[doc_id] = {
+            "dia": dia,
+            "hora": hora,
+            "asignatura": asignatura,
+        }
+
+    for doc in docs_horario:
+        if doc.id not in nuevas_clases:
+            operaciones.append(("delete", doc.reference))
+    for doc_id, datos_clase in nuevas_clases.items():
+        operaciones.append(("set", db.collection("horario").document(doc_id), datos_clase))
+
+    operaciones.append((
+        "set",
+        db.collection("configuracion").document(_clave_doc("horario_inicializado")),
+        {"valor": "1"},
+    ))
+
+    _ejecutar_lote(db, operaciones)
+    return len(franjas_validadas), len(clases_validadas)
 
 
 # --- CONSULTAS PARA EL DASHBOARD / RESUMEN 7 DÍAS ---
@@ -495,17 +875,25 @@ def obtener_eventos_proximos_7_dias():
     hoy_str = hoy.strftime("%Y-%m-%d")
     limite_str = limite.strftime("%Y-%m-%d")
 
-    conexion = conectar()
-    cursor = conexion.cursor()
-    cursor.execute("""
-        SELECT id, fecha, titulo, hora, categoria
-        FROM eventos
-        WHERE fecha >= ? AND fecha <= ?
-        ORDER BY fecha ASC, hora ASC
-    """, (hoy_str, limite_str))
-    filas = cursor.fetchall()
-    conexion.close()
-    return filas
+    db = conectar()
+    consulta = _aplicar_filtro(db.collection("eventos"), "fecha", ">=", hoy_str)
+    consulta = _aplicar_filtro(consulta, "fecha", "<=", limite_str)
+
+    registros = []
+    for doc in consulta.stream():
+        datos = doc.to_dict() or {}
+        fecha = str(datos.get("fecha", ""))
+        hora = str(datos.get("hora", "") or "")
+        registros.append((
+            fecha,
+            hora,
+            str(datos.get("creado_en", "")),
+            doc.id,
+            str(datos.get("titulo", "")),
+            str(datos.get("categoria", "")),
+        ))
+    registros.sort(key=lambda r: (r[0], r[1], r[2], r[3]))
+    return [(r[3], r[0], r[4], r[1], r[5]) for r in registros]
 
 
 def obtener_tareas_proximas_7_dias():
@@ -516,19 +904,23 @@ def obtener_tareas_proximas_7_dias():
     hoy_str = hoy.strftime("%Y-%m-%d")
     limite_str = limite.strftime("%Y-%m-%d")
 
-    conexion = conectar()
-    cursor = conexion.cursor()
-    cursor.execute("""
-        SELECT id, texto, prioridad, fecha_limite
-        FROM tareas
-        WHERE archivada = 0
-          AND tachada = 0
-          AND fecha_limite IS NOT NULL
-          AND fecha_limite != ''
-          AND fecha_limite >= ?
-          AND fecha_limite <= ?
-        ORDER BY fecha_limite ASC
-    """, (hoy_str, limite_str))
-    filas = cursor.fetchall()
-    conexion.close()
-    return filas
+    db = conectar()
+    consulta = _aplicar_filtro(db.collection("tareas"), "archivada", "==", 0)
+
+    registros = []
+    for doc in consulta.stream():
+        datos = doc.to_dict() or {}
+        if datos.get("tachada", 0):
+            continue
+        fecha_limite = str(datos.get("fecha_limite", "") or "")
+        if not fecha_limite or fecha_limite < hoy_str or fecha_limite > limite_str:
+            continue
+        registros.append((
+            fecha_limite,
+            str(datos.get("creado_en", "")),
+            doc.id,
+            str(datos.get("texto", "")),
+            str(datos.get("prioridad", "")),
+        ))
+    registros.sort(key=lambda r: (r[0], r[1], r[2]))
+    return [(r[2], r[3], r[4], r[0]) for r in registros]
