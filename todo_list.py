@@ -2,7 +2,7 @@ import base_datos
 from datetime import datetime
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
                              QLineEdit, QPushButton, QComboBox, QScrollArea,
-                             QCheckBox)
+                             QCheckBox, QSizePolicy)
 from PyQt6.QtCore import Qt
 
 
@@ -52,6 +52,7 @@ class ItemTarea(QWidget):
 
         self.checkbox = QCheckBox(texto)
         self.checkbox.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.checkbox.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.checkbox.setChecked(bool(tachada))
         self.checkbox.stateChanged.connect(self.cambiar_estado)
 
@@ -127,7 +128,8 @@ class VistaToDo(QWidget):
 
         self.input_fecha = QLineEdit()
         self.input_fecha.setPlaceholderText("Fecha (ej: 18/09/2026)")
-        self.input_fecha.setFixedWidth(180)
+        self.input_fecha.setMinimumWidth(160)
+        self.input_fecha.setMaximumWidth(220)
         self.input_fecha.setStyleSheet(
             "padding: 10px; background-color: #1A1D1A; color: white; border: 1px solid #555; border-radius: 5px; font-size: 15px;")
 
@@ -142,7 +144,7 @@ class VistaToDo(QWidget):
             "padding: 10px 20px; background-color: #8BD468; color: black; font-weight: bold; border-radius: 5px; font-size: 15px;")
         btn_add.clicked.connect(self.agregar_tarea)
 
-        layout_form.addWidget(self.input_texto)
+        layout_form.addWidget(self.input_texto, stretch=1)
         layout_form.addWidget(self.input_fecha)
         layout_form.addWidget(self.combo_prioridad)
         layout_form.addWidget(btn_add)
@@ -181,7 +183,7 @@ class VistaToDo(QWidget):
 
         layout_principal.addWidget(self.btn_toggle_formulario)
         layout_principal.addWidget(self.contenedor_formulario)
-        layout_principal.addWidget(zona_scroll)
+        layout_principal.addWidget(zona_scroll, stretch=1)
 
         self.cargar_tareas()
 

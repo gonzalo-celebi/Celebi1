@@ -1,7 +1,8 @@
 import sys
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
-                             QHBoxLayout, QPushButton, QLabel, QStackedWidget)
-from PyQt6.QtCore import Qt
+                             QHBoxLayout, QPushButton, QLabel, QStackedWidget,
+                             QSizePolicy)
+from PyQt6.QtCore import Qt, QEvent
 
 # IMPORTAR TUS PESTAÑAS EXTERNAS
 from dashboard import VistaDashboard
@@ -10,13 +11,29 @@ from calendario import VistaCalendario
 from todo_list import VistaToDo
 import base_datos
 
+
 class CelebiApp(QMainWindow):
     def __init__(self):
         super().__init__()
         base_datos.inicializar_bd()
 
         self.setWindowTitle("Celebi")
-        self.resize(1000, 650)
+        # Mantener el marco estándar del sistema operativo (sin modo sin bordes ni pantalla completa)
+        self.setWindowFlags(self.windowFlags() & ~Qt.WindowType.FramelessWindowHint)
+        self.setMinimumSize(820, 540)
+
+        pantalla = QApplication.primaryScreen()
+        if pantalla is not None:
+            area_util = pantalla.availableGeometry()
+            ancho = min(1100, max(820, int(area_util.width() * 0.85)))
+            alto = min(700, max(540, int(area_util.height() * 0.85)))
+            self.resize(ancho, alto)
+            self.move(
+                area_util.x() + max(0, (area_util.width() - ancho) // 2),
+                area_util.y() + max(0, (area_util.height() - alto) // 2),
+            )
+        else:
+            self.resize(1000, 650)
 
         widget_central = QWidget()
         self.setCentralWidget(widget_central)
@@ -26,8 +43,11 @@ class CelebiApp(QMainWindow):
 
         # --- BARRA SUPERIOR ---
         barra_superior = QWidget()
+        barra_superior.setFixedHeight(56)
+        barra_superior.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         barra_superior.setStyleSheet("background-color: #242824; border-bottom: 1px solid #8BD468;")
         layout_barra = QHBoxLayout(barra_superior)
+        layout_barra.setContentsMargins(10, 0, 16, 0)
 
         self.btn_menu = QPushButton("☰")
         self.btn_menu.setFixedSize(40, 40)
@@ -75,6 +95,7 @@ class CelebiApp(QMainWindow):
         layout_menu.addStretch()
 
         self.pantallas = QStackedWidget()
+        self.pantallas.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
         # INCRUSTAR LAS PESTAÑAS EXTERNAS
         self.pantalla_dashboard = VistaDashboard()
@@ -93,27 +114,37 @@ class CelebiApp(QMainWindow):
         self.btn_todo.clicked.connect(lambda: self.cambiar_pantalla(3))
 
         layout_area_central.addWidget(self.menu_lateral)
-        layout_area_central.addWidget(self.pantallas)
+        layout_area_central.addWidget(self.pantallas, stretch=1)
 
         layout_principal.addWidget(barra_superior)
-        layout_principal.addWidget(area_central)
+        layout_principal.addWidget(area_central, stretch=1)
 
         self.overlay = QPushButton(self.pantallas)
         self.overlay.setStyleSheet("background-color: transparent; border: none;")
         self.overlay.clicked.connect(self.ocultar_menu)
         self.overlay.hide()
+        self.pantallas.installEventFilter(self)
+
+    def mostrar_maximizado(self):
+        """Maximiza respetando la barra de tareas del sistema (equivalente a zoomed)."""
+        self.showMaximized()
+
+    def eventFilter(self, obj, event):
+        if obj is self.pantallas and event.type() == QEvent.Type.Resize and hasattr(self, 'overlay'):
+            self.overlay.setGeometry(self.pantallas.rect())
+        return super().eventFilter(obj, event)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         if hasattr(self, 'overlay'):
-            self.overlay.resize(self.pantallas.size())
+            self.overlay.setGeometry(self.pantallas.rect())
 
     def alternar_menu(self):
         if self.menu_lateral.isVisible():
             self.ocultar_menu()
         else:
             self.menu_lateral.show()
-            self.overlay.resize(self.pantallas.size())
+            self.overlay.setGeometry(self.pantallas.rect())
             self.overlay.show()
             self.overlay.raise_()
 
@@ -128,9 +159,10 @@ class CelebiApp(QMainWindow):
         self.pantallas.setCurrentIndex(indice)
         self.ocultar_menu()
 
+
 if __name__ == "__main__":
     app = QApplication(sys.argv)
     app.setStyleSheet("QMainWindow { background-color: #1A1D1A; }")
     ventana = CelebiApp()
-    ventana.show()
+    ventana.mostrar_maximizado()
     sys.exit(app.exec())

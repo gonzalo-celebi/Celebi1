@@ -2,9 +2,9 @@ import base_datos
 from datetime import date as dt_date
 from PyQt6.QtWidgets import (QWidget, QHBoxLayout, QVBoxLayout, QLabel,
                              QCalendarWidget, QLineEdit, QComboBox, QPushButton,
-                             QInputDialog, QCheckBox, QScrollArea)
+                             QInputDialog, QCheckBox, QScrollArea, QSizePolicy)
 from PyQt6.QtGui import QPainter, QColor, QTextCharFormat, QFont, QPen
-from PyQt6.QtCore import Qt, QDate
+from PyQt6.QtCore import Qt, QDate, QPointF, QRectF
 
 COLORES_CATEGORIAS = {
     "Examen": QColor("#FF6B6B"),  # Rojo
@@ -13,6 +13,8 @@ COLORES_CATEGORIAS = {
     "Fútbol": QColor("#FF9F43"),  # Naranja
     "Otro": QColor("#A3E487")  # Verde suave
 }
+
+ORDEN_CATEGORIAS = ["Examen", "Entrega", "Prácticas", "Fútbol", "Otro"]
 
 
 class ItemEvento(QWidget):
@@ -31,6 +33,7 @@ class ItemEvento(QWidget):
         lbl_texto = QLabel(f"{texto_hora}{titulo} <span style='color: #888888; font-size: 12px;'>({categoria})</span>")
         lbl_texto.setStyleSheet("font-size: 14px; color: #E0E0E0;")
         lbl_texto.setTextFormat(Qt.TextFormat.RichText)
+        lbl_texto.setWordWrap(True)
 
         btn_borrar = QPushButton("🗑️")
         btn_borrar.setFixedSize(26, 26)
@@ -50,8 +53,7 @@ class ItemEvento(QWidget):
         btn_borrar.clicked.connect(self.eliminar)
 
         layout.addWidget(lbl_punto)
-        layout.addWidget(lbl_texto)
-        layout.addStretch()
+        layout.addWidget(lbl_texto, stretch=1)
         layout.addWidget(btn_borrar)
 
     def eliminar(self):
@@ -64,11 +66,79 @@ class CalendarioMarcadores(QCalendarWidget):
         super().__init__()
         self.eventos_db = []
         self.categorias_activas = []
+        self.eventos_por_fecha = {}
 
     def cargar_datos(self, eventos_db, categorias_activas):
         self.eventos_db = eventos_db
-        self.categorias_activas = categorias_activas
+        self.categorias_activas = list(categorias_activas)
+        activas_set = set(self.categorias_activas)
+
+        agrupados = {}
+        for fecha_str, cat in eventos_db:
+            if cat in activas_set:
+                agrupados.setdefault(fecha_str, []).append(cat)
+
+        orden_mapa = {cat: idx for idx, cat in enumerate(ORDEN_CATEGORIAS)}
+        for fecha_str, lista_cats in agrupados.items():
+            lista_cats.sort(key=lambda c: (orden_mapa.get(c, len(ORDEN_CATEGORIAS)), c))
+
+        self.eventos_por_fecha = agrupados
         self.updateCells()
+
+    def obtener_categorias_dia(self, fecha_str):
+        return list(self.eventos_por_fecha.get(fecha_str, []))
+
+    def calcular_layout_puntos(self, rect, total_puntos):
+        radio = max(2.5, min(4.2, min(rect.width(), rect.height()) * 0.045))
+        if total_puntos <= 0:
+            return radio, [], 0
+
+        paso_x = (radio * 2.0) + max(3.0, radio)
+        paso_y = (radio * 2.0) + max(3.0, radio * 0.9)
+        margen_x = 6.0
+
+        y_top = rect.top() + max(24.0, rect.height() * 0.36)
+        y_bottom = max(y_top + (2.0 * radio), rect.bottom() - 5.0)
+
+        ancho_disp = max(radio * 2.0, rect.width() - (2.0 * margen_x))
+        alto_disp = max(radio * 2.0, y_bottom - y_top)
+
+        max_por_fila = max(1, int((ancho_disp - (2.0 * radio)) // paso_x) + 1)
+        max_filas = max(1, min(3, int((alto_disp - (2.0 * radio)) // paso_y) + 1))
+        capacidad = max_por_fila * max_filas
+
+        if total_puntos > capacidad:
+            visibles = max(1, capacidad - 1)
+            extra_ocultos = total_puntos - visibles
+        else:
+            visibles = total_puntos
+            extra_ocultos = 0
+
+        filas = []
+        restantes = visibles
+        while restantes > 0:
+            en_fila = min(max_por_fila, restantes)
+            filas.append(en_fila)
+            restantes -= en_fila
+
+        num_filas = len(filas)
+        alto_bloque = (2.0 * radio) + ((num_filas - 1) * paso_y)
+        y_inicio = y_top + max(0.0, (alto_disp - alto_bloque) / 2.0) + radio
+        centro_x = rect.left() + (rect.width() / 2.0)
+
+        posiciones = []
+        for idx_fila, cantidad in enumerate(filas):
+            slots_fila = cantidad + (1 if extra_ocultos > 0 and idx_fila == num_filas - 1 and max_por_fila > 1 else 0)
+            ancho_fila = (slots_fila - 1) * paso_x
+            x_inicio = centro_x - (ancho_fila / 2.0)
+            cy = y_inicio + (idx_fila * paso_y)
+            cy = max(rect.top() + radio, min(rect.bottom() - radio, cy))
+            for col in range(cantidad):
+                cx = x_inicio + (col * paso_x)
+                cx = max(rect.left() + radio, min(rect.right() - radio, cx))
+                posiciones.append((cx, cy))
+
+        return radio, posiciones, extra_ocultos
 
     def paintCell(self, painter, rect, date):
         dia_sem = date.dayOfWeek()
@@ -121,24 +191,32 @@ class CalendarioMarcadores(QCalendarWidget):
         painter.drawText(rect.adjusted(0, 8, 0, 0), Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter,
                          str(date.day()))
 
-        # 5. Puntos de eventos
+        # 5. Puntos de eventos (múltiples eventos lado a lado sin colapsar duplicados)
         fecha_str = date.toString("yyyy-MM-dd")
-        categorias_hoy = [cat for f, cat in self.eventos_db if f == fecha_str and cat in self.categorias_activas]
+        categorias_hoy = self.obtener_categorias_dia(fecha_str)
 
         if categorias_hoy:
-            categorias_hoy = list(set(categorias_hoy))[:5]
-            radio = 2.5
-            espacio = 8
-            ancho_total = (len(categorias_hoy) - 1) * espacio
-            x_inicio = int(rect.center().x() - (ancho_total / 2))
-            y_punto = int(rect.center().y() + 4)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            radio, posiciones, extra_ocultos = self.calcular_layout_puntos(rect, len(categorias_hoy))
 
             painter.setPen(Qt.PenStyle.NoPen)
-            for i, cat in enumerate(categorias_hoy):
+            for (cx, cy), cat in zip(posiciones, categorias_hoy):
                 color = COLORES_CATEGORIAS.get(cat, QColor("#8BD468"))
                 painter.setBrush(color)
-                painter.drawEllipse(int(x_inicio + (i * espacio) - radio), int(y_punto - radio), int(radio * 2),
-                                    int(radio * 2))
+                painter.drawEllipse(QPointF(cx, cy), radio, radio)
+
+            if extra_ocultos > 0 and posiciones:
+                ultimo_x, ultimo_y = posiciones[-1]
+                fuente_extra = painter.font()
+                fuente_extra.setPointSize(7)
+                fuente_extra.setBold(True)
+                painter.setFont(fuente_extra)
+                painter.setPen(QColor("#A3E487"))
+                x_texto = ultimo_x + radio + 3.0
+                ancho_texto = max(14.0, rect.right() - x_texto - 2.0)
+                rect_extra = QRectF(x_texto, ultimo_y - radio - 3.0, ancho_texto, (radio * 2.0) + 6.0)
+                painter.drawText(rect_extra, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                                 f"+{extra_ocultos}")
 
         painter.restore()
 
@@ -152,6 +230,7 @@ class VistaCalendario(QWidget):
 
         self.calendario = CalendarioMarcadores()
         self.calendario.setVerticalHeaderFormat(QCalendarWidget.VerticalHeaderFormat.NoVerticalHeader)
+        self.calendario.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
         formato_cabecera = QTextCharFormat()
         formato_cabecera.setForeground(QColor("#8BD468"))
@@ -175,7 +254,8 @@ class VistaCalendario(QWidget):
         """)
 
         panel_eventos = QWidget()
-        panel_eventos.setFixedWidth(350)
+        panel_eventos.setMinimumWidth(310)
+        panel_eventos.setMaximumWidth(440)
         layout_eventos = QVBoxLayout(panel_eventos)
 
         self.lbl_fecha_seleccionada = QLabel("Selecciona un día")
@@ -249,19 +329,27 @@ class VistaCalendario(QWidget):
         self.layout_filtros = QVBoxLayout()
         self.checkboxes_filtros = []
 
-        for cat in ["Examen", "Entrega", "Prácticas", "Fútbol", "Otro"]:
+        categorias_iniciales = list(ORDEN_CATEGORIAS)
+        categorias_conocidas = set(categorias_iniciales)
+        for cat in categorias_iniciales:
             self.combo_categoria.addItem(cat)
             self.crear_checkbox_filtro(cat)
+
+        for _, cat_guardada in base_datos.obtener_todos_los_eventos():
+            if cat_guardada and cat_guardada not in categorias_conocidas:
+                categorias_conocidas.add(cat_guardada)
+                self.combo_categoria.addItem(cat_guardada)
+                self.crear_checkbox_filtro(cat_guardada)
 
         layout_eventos.addWidget(self.lbl_fecha_seleccionada)
         layout_eventos.addWidget(self.btn_toggle_formulario)
         layout_eventos.addWidget(self.contenedor_formulario)
-        layout_eventos.addWidget(scroll_eventos)
+        layout_eventos.addWidget(scroll_eventos, stretch=1)
         layout_eventos.addWidget(self.lbl_filtros)
         layout_eventos.addLayout(self.layout_filtros)
 
-        layout_cal_principal.addWidget(self.calendario)
-        layout_cal_principal.addWidget(panel_eventos)
+        layout_cal_principal.addWidget(self.calendario, stretch=3)
+        layout_cal_principal.addWidget(panel_eventos, stretch=1)
 
         self.calendario.selectionChanged.connect(self.actualizar_fecha_panel)
         self.actualizar_fecha_panel()
@@ -314,9 +402,14 @@ class VistaCalendario(QWidget):
     def agregar_categoria(self):
         nueva_cat, ok = QInputDialog.getText(self, "Nueva Categoría", "Nombre de la nueva categoría:")
         if ok and nueva_cat:
-            self.combo_categoria.addItem(nueva_cat)
+            nueva_cat = nueva_cat.strip()
+            if not nueva_cat:
+                return
+            existentes = [self.combo_categoria.itemText(i) for i in range(self.combo_categoria.count())]
+            if nueva_cat not in existentes:
+                self.combo_categoria.addItem(nueva_cat)
+                self.crear_checkbox_filtro(nueva_cat)
             self.combo_categoria.setCurrentText(nueva_cat)
-            self.crear_checkbox_filtro(nueva_cat)
 
     def guardar_nuevo_evento(self):
         titulo = self.input_evento.text().strip()
@@ -351,12 +444,7 @@ class VistaCalendario(QWidget):
                 item.widget().deleteLater()
 
         fecha_db = fecha_qt.toString("yyyy-MM-dd")
-
-        conexion = base_datos.conectar()
-        cursor = conexion.cursor()
-        cursor.execute("SELECT id, titulo, hora, categoria FROM eventos WHERE fecha = ?", (fecha_db,))
-        eventos_hoy = cursor.fetchall()
-        conexion.close()
+        eventos_hoy = base_datos.obtener_eventos_por_fecha(fecha_db)
 
         hay_visibles = False
         for id_ev, titulo, hora, categoria in eventos_hoy:

@@ -38,14 +38,15 @@ class TarjetaItem(QFrame):
         layout.setContentsMargins(12, 8, 12, 8)
 
         lbl_titulo = QLabel(titulo)
+        lbl_titulo.setWordWrap(True)
         lbl_titulo.setStyleSheet(
             "color: #FFFFFF; font-size: 14px; font-weight: bold; border: none; background: transparent;")
 
         lbl_subtexto = QLabel(subtexto)
+        lbl_subtexto.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         lbl_subtexto.setStyleSheet("color: #A0A0A0; font-size: 12px; border: none; background: transparent;")
 
-        layout.addWidget(lbl_titulo)
-        layout.addStretch()
+        layout.addWidget(lbl_titulo, stretch=1)
         layout.addWidget(lbl_subtexto)
 
         if tag_texto:
@@ -112,12 +113,9 @@ class VistaDashboard(QWidget):
         layout_raiz.setSpacing(12)
 
         # Fecha superior con día de la semana incluido
-        hoy = datetime.now()
-        dia_semana_hoy = DIAS_SEMANA[hoy.weekday()].lower()
-        texto_fecha_hoy = f"📅 Hoy es {dia_semana_hoy}, {hoy.day} de {MESES[hoy.month]} de {hoy.year}"
-
-        self.lbl_fecha_actual = QLabel(texto_fecha_hoy)
+        self.lbl_fecha_actual = QLabel()
         self.lbl_fecha_actual.setStyleSheet("color: #8BD468; font-size: 16px; font-weight: bold;")
+        self.actualizar_fecha_cabecera()
         layout_raiz.addWidget(self.lbl_fecha_actual)
 
         layout_asistente = QHBoxLayout()
@@ -188,7 +186,14 @@ class VistaDashboard(QWidget):
 
         self.actualizar_resumen()
 
+    def actualizar_fecha_cabecera(self):
+        hoy = datetime.now()
+        dia_semana_hoy = DIAS_SEMANA[hoy.weekday()].lower()
+        texto_fecha_hoy = f"📅 Hoy es {dia_semana_hoy}, {hoy.day} de {MESES[hoy.month]} de {hoy.year}"
+        self.lbl_fecha_actual.setText(texto_fecha_hoy)
+
     def actualizar_resumen(self):
+        self.actualizar_fecha_cabecera()
         self.sec_examenes.limpiar()
         self.sec_entregas.limpiar()
         self.sec_practicas.limpiar()
