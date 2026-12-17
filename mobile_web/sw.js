@@ -1,5 +1,5 @@
-const SHELL_CACHE = "celebi-shell-v3";
-const API_CACHE = "celebi-api-v3";
+const SHELL_CACHE = "celebi-shell-v4";
+const API_CACHE = "celebi-api-v4";
 
 const SHELL_ASSETS = [
   "/",

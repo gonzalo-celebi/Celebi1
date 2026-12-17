@@ -648,6 +648,27 @@ select {
   border-radius: var(--radius-sm);
 }
 
+.slot-cell-empty {
+  width: 100%;
+  min-height: 44px;
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-base);
+}
+
+.slot-cell-display {
+  width: 100%;
+  min-height: 44px;
+  border-radius: var(--radius-sm);
+  color: #FFFFFF;
+  font-size: 14px;
+  font-weight: 700;
+  padding: 8px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+}
+
 .slot-cell-btn {
   width: 100%;
   min-height: 44px;

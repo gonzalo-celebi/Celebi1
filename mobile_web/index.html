@@ -154,6 +154,7 @@
             <button type="button" class="seg-btn" id="btn-view-week">Semana</button>
           </div>
           <div class="toolbar-actions">
+            <button type="button" class="btn btn-secondary" id="btn-toggle-horario-edit" aria-pressed="false">✏️ Editar</button>
             <button type="button" class="btn btn-secondary" id="btn-edit-franjas">Franjas</button>
             <button type="button" class="btn btn-secondary" id="btn-export-plantilla">Exportar</button>
             <button type="button" class="btn btn-secondary" id="btn-import-plantilla">Importar</button>
@@ -163,7 +164,7 @@
 
         <div class="day-pills" id="horario-day-tabs" role="tablist" aria-label="Días de la semana"></div>
 
-        <div class="schedule-hint">Toca cualquier bloque para asignar, cambiar o borrar una asignatura.</div>
+        <div class="schedule-hint" id="horario-hint" hidden>Modo edición activo: toca cualquier bloque para asignar, cambiar o borrar una asignatura.</div>
 
         <div class="schedule-day-list" id="horario-day-list"></div>
 

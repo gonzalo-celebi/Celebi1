@@ -38,6 +38,7 @@
   const state = {
     activeTab: "dashboard",
     horarioMode: "day",
+    horarioEditMode: false,
     selectedDay: getInitialWeekday(),
     calYear: now.getFullYear(),
     calMonth: now.getMonth() + 1,
@@ -443,6 +444,19 @@
     const data = state.horario;
     if (!data) return;
 
+    const editBtn = document.getElementById("btn-toggle-horario-edit");
+    if (editBtn) {
+      editBtn.textContent = state.horarioEditMode ? "✅ Terminar" : "✏️ Editar";
+      editBtn.classList.toggle("btn-primary", state.horarioEditMode);
+      editBtn.classList.toggle("btn-secondary", !state.horarioEditMode);
+      editBtn.setAttribute("aria-pressed", String(state.horarioEditMode));
+    }
+
+    const hintEl = document.getElementById("horario-hint");
+    if (hintEl) {
+      hintEl.hidden = !state.horarioEditMode;
+    }
+
     const dayTabs = document.getElementById("horario-day-tabs");
     dayTabs.hidden = state.horarioMode !== "day";
     dayTabs.innerHTML = data.dias
@@ -481,23 +495,40 @@
             `;
           }
           const asig = clasesDia[franja.etiqueta] || "";
-          const style = asig ? `style="background-color:${getSubjectColor(asig)}"` : "";
-          const cls = asig ? "slot-cell-btn has-subject" : "slot-cell-btn";
-          const label = asig || "+ Añadir clase";
-          return `
-            <div class="slot-row">
-              <span class="slot-time">${escapeHtml(franja.etiqueta)}</span>
+          let cellHtml;
+          if (state.horarioEditMode) {
+            const style = asig ? `style="background-color:${getSubjectColor(asig)}"` : "";
+            const cls = asig ? "slot-cell-btn has-subject" : "slot-cell-btn";
+            const label = asig || "+ Añadir clase";
+            cellHtml = `
               <button type="button" class="${cls}" ${style} data-dia="${escapeHtml(state.selectedDay)}" data-hora="${escapeHtml(franja.etiqueta)}" data-asig="${escapeHtml(asig)}">
                 ${escapeHtml(label)}
               </button>
+            `;
+          } else if (asig) {
+            cellHtml = `
+              <div class="slot-cell-display" style="background-color:${getSubjectColor(asig)}">
+                ${escapeHtml(asig)}
+              </div>
+            `;
+          } else {
+            cellHtml = `<div class="slot-cell-empty" aria-hidden="true"></div>`;
+          }
+
+          return `
+            <div class="slot-row">
+              <span class="slot-time">${escapeHtml(franja.etiqueta)}</span>
+              ${cellHtml}
             </div>
           `;
         })
         .join("");
 
-      dayList.querySelectorAll(".slot-cell-btn").forEach((btn) => {
-        btn.addEventListener("click", () => openCellModal(btn.dataset.dia, btn.dataset.hora, btn.dataset.asig));
-      });
+      if (state.horarioEditMode) {
+        dayList.querySelectorAll(".slot-cell-btn").forEach((btn) => {
+          btn.addEventListener("click", () => openCellModal(btn.dataset.dia, btn.dataset.hora, btn.dataset.asig));
+        });
+      }
     } else {
       const weekGrid = document.getElementById("horario-week-grid");
       const headers = ["Hora", ...data.dias]
@@ -513,13 +544,23 @@
           const cells = data.dias
             .map((dia) => {
               const asig = (data.clases && data.clases[dia] && data.clases[dia][franja.etiqueta]) || "";
-              const style = asig ? `style="background-color:${getSubjectColor(asig)}"` : "";
-              const cls = asig ? "slot-cell-btn has-subject" : "slot-cell-btn";
-              return `
-                <button type="button" class="${cls}" ${style} data-dia="${escapeHtml(dia)}" data-hora="${escapeHtml(franja.etiqueta)}" data-asig="${escapeHtml(asig)}">
-                  ${escapeHtml(asig || "—")}
-                </button>
-              `;
+              if (state.horarioEditMode) {
+                const style = asig ? `style="background-color:${getSubjectColor(asig)}"` : "";
+                const cls = asig ? "slot-cell-btn has-subject" : "slot-cell-btn";
+                return `
+                  <button type="button" class="${cls}" ${style} data-dia="${escapeHtml(dia)}" data-hora="${escapeHtml(franja.etiqueta)}" data-asig="${escapeHtml(asig)}">
+                    ${escapeHtml(asig || "+")}
+                  </button>
+                `;
+              }
+              if (asig) {
+                return `
+                  <div class="slot-cell-display" style="background-color:${getSubjectColor(asig)}">
+                    ${escapeHtml(asig)}
+                  </div>
+                `;
+              }
+              return `<div class="slot-cell-empty" aria-hidden="true"></div>`;
             })
             .join("");
           return `${timeCol}${cells}`;
@@ -527,9 +568,11 @@
         .join("");
 
       weekGrid.innerHTML = `${headers}${rows}`;
-      weekGrid.querySelectorAll(".slot-cell-btn").forEach((btn) => {
-        btn.addEventListener("click", () => openCellModal(btn.dataset.dia, btn.dataset.hora, btn.dataset.asig));
-      });
+      if (state.horarioEditMode) {
+        weekGrid.querySelectorAll(".slot-cell-btn").forEach((btn) => {
+          btn.addEventListener("click", () => openCellModal(btn.dataset.dia, btn.dataset.hora, btn.dataset.asig));
+        });
+      }
     }
   }
 
@@ -1233,6 +1276,13 @@
       state.horarioMode = "week";
       renderHorario();
     });
+    const toggleEditBtn = document.getElementById("btn-toggle-horario-edit");
+    if (toggleEditBtn) {
+      toggleEditBtn.addEventListener("click", () => {
+        state.horarioEditMode = !state.horarioEditMode;
+        renderHorario();
+      });
+    }
     document.getElementById("btn-edit-franjas").addEventListener("click", openFranjasModal);
     document.getElementById("btn-export-plantilla").addEventListener("click", exportarPlantilla);
 
