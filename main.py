@@ -1,7 +1,11 @@
+import ctypes
+import os
+import subprocess
 import sys
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
                              QHBoxLayout, QPushButton, QLabel, QStackedWidget,
                              QSizePolicy)
+from PyQt6.QtGui import QIcon
 from PyQt6.QtCore import Qt, QEvent
 
 # IMPORTAR TUS PESTAÑAS EXTERNAS
@@ -12,12 +16,95 @@ from todo_list import VistaToDo
 import base_datos
 
 
+def resource_path(relative_path):
+    """Devuelve la ruta absoluta de un recurso compatible con PyInstaller --onefile."""
+    base_path = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base_path, relative_path)
+
+
+def _iterar_rutas_recurso(nombres_relativos):
+    rutas_vistas = set()
+    candidatas = [resource_path(nombre) for nombre in nombres_relativos]
+    if getattr(sys, "frozen", False):
+        dir_exe = os.path.dirname(os.path.abspath(sys.executable))
+        candidatas.extend(os.path.join(dir_exe, nombre) for nombre in nombres_relativos)
+
+    for ruta in candidatas:
+        clave = os.path.normcase(os.path.abspath(ruta))
+        if clave in rutas_vistas:
+            continue
+        rutas_vistas.add(clave)
+        if os.path.isfile(ruta):
+            yield ruta
+
+
+def cargar_icono_app():
+    """Carga el icono de Celebi compatible con ejecución normal y PyInstaller --onefile."""
+    for ruta in _iterar_rutas_recurso((
+        "Celebi.ico",
+        "Celebi.png",
+        os.path.join("mobile_web", "celebi.png"),
+    )):
+        icono = QIcon(ruta)
+        if not icono.isNull():
+            return icono
+    return QIcon()
+
+
+def configurar_app_id_windows(app_id="gonzalo.celebi.app"):
+    """Asigna el AppUserModelID en Windows para mostrar correctamente el icono en la barra de tareas."""
+    if sys.platform != "win32":
+        return False
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(app_id)
+        return True
+    except Exception:
+        return False
+
+
+def configurar_subprocess_sin_ventana():
+    """Evita que llamadas a subprocess (como gcloud) abran consolas en Windows."""
+    if sys.platform != "win32":
+        return False
+    create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if not create_no_window:
+        return False
+    if getattr(subprocess.Popen, "_celebi_no_window", False):
+        return True
+
+    _PopenOriginal = subprocess.Popen
+    _banderas_exclusivas = getattr(subprocess, "CREATE_NEW_CONSOLE", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+
+    class _PopenSinVentana(_PopenOriginal):
+        _celebi_no_window = True
+
+        def __init__(self, *args, **kwargs):
+            if len(args) > 13:
+                args_lista = list(args)
+                banderas = args_lista[13] or 0
+                if not (banderas & _banderas_exclusivas):
+                    args_lista[13] = banderas | create_no_window
+                args = tuple(args_lista)
+            else:
+                banderas = kwargs.get("creationflags", 0) or 0
+                if not (banderas & _banderas_exclusivas):
+                    kwargs["creationflags"] = banderas | create_no_window
+            super().__init__(*args, **kwargs)
+
+    subprocess.Popen = _PopenSinVentana
+    return True
+
+
 class CelebiApp(QMainWindow):
     def __init__(self):
         super().__init__()
+        configurar_subprocess_sin_ventana()
         base_datos.inicializar_bd()
 
         self.setWindowTitle("Celebi")
+        icono = cargar_icono_app()
+        if not icono.isNull():
+            self.setWindowIcon(icono)
         # Mantener el marco estándar del sistema operativo (sin modo sin bordes ni pantalla completa)
         self.setWindowFlags(self.windowFlags() & ~Qt.WindowType.FramelessWindowHint)
         self.setMinimumSize(820, 540)
@@ -98,7 +185,7 @@ class CelebiApp(QMainWindow):
         self.pantallas.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
         # INCRUSTAR LAS PESTAÑAS EXTERNAS
-        self.pantalla_dashboard = VistaDashboard()
+        self.pantalla_dashboard = VistaDashboard(resource_path_fn=resource_path)
         self.pantalla_horario = VistaHorario()
         self.pantalla_calendario = VistaCalendario()
         self.pantalla_todo = VistaToDo()
@@ -160,9 +247,18 @@ class CelebiApp(QMainWindow):
         self.ocultar_menu()
 
 
-if __name__ == "__main__":
+def main():
+    configurar_subprocess_sin_ventana()
+    configurar_app_id_windows()
     app = QApplication(sys.argv)
+    icono = cargar_icono_app()
+    if not icono.isNull():
+        app.setWindowIcon(icono)
     app.setStyleSheet("QMainWindow { background-color: #1A1D1A; }")
     ventana = CelebiApp()
     ventana.mostrar_maximizado()
-    sys.exit(app.exec())
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

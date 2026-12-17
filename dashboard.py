@@ -1,9 +1,10 @@
 import os
 import random
+import sys
 from datetime import datetime
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
                              QScrollArea, QFrame)
-from PyQt6.QtGui import QPixmap
+from PyQt6.QtGui import QIcon, QPixmap
 from PyQt6.QtCore import Qt
 
 import base_datos
@@ -11,6 +12,49 @@ import base_datos
 DIAS_SEMANA = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
 MESES = ["", "enero", "febrero", "marzo", "abril", "mayo", "junio",
          "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"]
+
+
+def resource_path(relative_path):
+    """Devuelve la ruta absoluta de un recurso compatible con PyInstaller --onefile."""
+    base_path = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base_path, relative_path)
+
+
+def _iterar_rutas_recurso(nombres_relativos, resolver=resource_path):
+    rutas_vistas = set()
+    candidatas = [resolver(nombre) for nombre in nombres_relativos]
+    if getattr(sys, "frozen", False):
+        dir_exe = os.path.dirname(os.path.abspath(sys.executable))
+        candidatas.extend(os.path.join(dir_exe, nombre) for nombre in nombres_relativos)
+
+    for ruta in candidatas:
+        clave = os.path.normcase(os.path.abspath(ruta))
+        if clave in rutas_vistas:
+            continue
+        rutas_vistas.add(clave)
+        if os.path.isfile(ruta):
+            yield ruta
+
+
+def _cargar_pixmap_celebi(resolver=resource_path):
+    """Carga y escala la imagen/icono de Celebi para el panel del dashboard."""
+    for ruta in _iterar_rutas_recurso(
+        ("Celebi.png", os.path.join("mobile_web", "celebi.png"), "Celebi.ico"),
+        resolver=resolver,
+    ):
+        if ruta.lower().endswith(".ico"):
+            pixmap = QIcon(ruta).pixmap(128, 128)
+            if pixmap.isNull():
+                pixmap = QPixmap(ruta)
+        else:
+            pixmap = QPixmap(ruta)
+        if not pixmap.isNull():
+            return pixmap.scaled(
+                95, 95,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+    return None
 
 
 def formatear_fecha_con_dia(fecha_str):
@@ -106,7 +150,7 @@ class SeccionResumen(QWidget):
 
 
 class VistaDashboard(QWidget):
-    def __init__(self):
+    def __init__(self, resource_path_fn=None):
         super().__init__()
         layout_raiz = QVBoxLayout(self)
         layout_raiz.setContentsMargins(25, 15, 25, 20)
@@ -125,10 +169,8 @@ class VistaDashboard(QWidget):
         self.lbl_avatar.setFixedSize(100, 100)
         self.lbl_avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-        ruta_img = os.path.join(os.path.dirname(__file__), "Celebi.png")
-        if os.path.exists(ruta_img):
-            pixmap = QPixmap(ruta_img).scaled(95, 95, Qt.AspectRatioMode.KeepAspectRatio,
-                                              Qt.TransformationMode.SmoothTransformation)
+        pixmap = _cargar_pixmap_celebi(resource_path_fn or resource_path)
+        if pixmap is not None:
             self.lbl_avatar.setPixmap(pixmap)
         else:
             self.lbl_avatar.setText("🌱\nCelebi")

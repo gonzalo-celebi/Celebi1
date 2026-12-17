@@ -1,6 +1,7 @@
 import json
 import os
 import sqlite3
+import sys
 import urllib.parse
 from datetime import datetime, timedelta, timezone
 
@@ -97,11 +98,19 @@ def conectar():
         error_adc = err
 
     rutas_candidatas = []
-    for ruta in [
+    posibles = [
         FIREBASE_KEY_PATH,
         os.path.join(os.path.dirname(os.path.abspath(__file__)), "firebase_key.json"),
         os.path.abspath("firebase_key.json"),
-    ]:
+    ]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        posibles.append(os.path.join(meipass, "firebase_key.json"))
+    if getattr(sys, "frozen", False):
+        posibles.append(
+            os.path.join(os.path.dirname(os.path.abspath(sys.executable)), "firebase_key.json")
+        )
+    for ruta in posibles:
         if ruta and ruta not in rutas_candidatas:
             rutas_candidatas.append(ruta)
 
